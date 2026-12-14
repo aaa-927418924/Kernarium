@@ -460,8 +460,8 @@ class Assembler:
             added = False
             for position, item in sp.items():
                 kind = item[0]
-                if kind == _ADRP or position in expanded or \
-                        position in expanded_b or position in expanded_v:
+                if kind == _ADRP or position in expanded_b or \
+                        position in expanded_v:
                     continue
                 if kind == _B:
                     target = item[1]
@@ -473,9 +473,23 @@ class Assembler:
                 delta = self._address(index) - self._address(position)
                 if kind == _B:
                     # A branch whose target is beyond the +-128 MiB reach
-                    # becomes adrp/add/br, three words in place of one.
+                    # becomes adrp/add/br, three words in place of one. It
+                    # is re-read every round: other expansions can push a
+                    # target that was in reach out of it.
                     if not -(1 << 27) <= delta < (1 << 27):
                         expanded_b.add(position)
+                        added = True
+                    continue
+                if position in expanded:
+                    # The long form's unconditional branch is at the next
+                    # word. Other expansions can since have pushed it out
+                    # of its own reach; then the site becomes a veneer.
+                    if not -(1 << 27) <= delta - 4 < (1 << 27):
+                        expanded.discard(position)
+                        if kind == _BC and item[1] >= 14:
+                            expanded_b.add(position)
+                        else:
+                            expanded_v.add(position)
                         added = True
                     continue
                 reach = 1 << (15 if kind == _TBZ else 20)
