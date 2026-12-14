@@ -352,6 +352,9 @@ class Assembler:
         # where an unconditional branch became a three-word veneer.
         self._ex: list[int] = []
         self._exb: list[int] = []
+        # Positions where a conditional branch became an inverted branch
+        # over a three-word veneer (four words in all).
+        self._exv: list[int] = []
         # The position of each indexed entry label, by its word index. A
         # library the size of WebView's Chromium has tens of millions of
         # entry labels; a dict of their names would cost gigabytes, so the
@@ -429,7 +432,8 @@ class Assembler:
     # layout
     def _address(self, index: int) -> int:
         return 4 * (index + bisect.bisect_left(self._ex, index) +
-                    2 * bisect.bisect_left(self._exb, index))
+                    2 * bisect.bisect_left(self._exb, index) +
+                    3 * bisect.bisect_left(self._exv, index))
 
     def _label_index(self, name) -> int:
         if isinstance(name, int):
@@ -448,14 +452,16 @@ class Assembler:
         labels = self._labels
         expanded: set[int] = set()
         expanded_b: set[int] = set()
+        expanded_v: set[int] = set()
         while True:
             self._ex = sorted(expanded)
             self._exb = sorted(expanded_b)
+            self._exv = sorted(expanded_v)
             added = False
             for position, item in sp.items():
                 kind = item[0]
                 if kind == _ADRP or position in expanded or \
-                        position in expanded_b:
+                        position in expanded_b or position in expanded_v:
                     continue
                 if kind == _B:
                     target = item[1]
@@ -474,15 +480,40 @@ class Assembler:
                     continue
                 reach = 1 << (15 if kind == _TBZ else 20)
                 if not -reach <= delta < reach:
-                    expanded.add(position)
+                    # The long form's unconditional branch is at the next
+                    # word; a target beyond its own reach needs a veneer
+                    # (AL/NV need no condition, so three words, not four).
+                    if not -(1 << 27) <= delta - 4 < (1 << 27):
+                        if kind == _BC and item[1] >= 14:
+                            expanded_b.add(position)
+                        else:
+                            expanded_v.add(position)
+                    else:
+                        expanded.add(position)
                     added = True
             if not added:
                 break
         self._ex = sorted(expanded)
         self._exb = sorted(expanded_b)
+        self._exv = sorted(expanded_v)
         out = array("I")
         words = self._w
         last = 0
+
+        def emit_veneer(target, at: int) -> None:
+            address = self._address(self._label_index(target))
+            pages = (address >> 12) - (at >> 12)
+            if not -(1 << 20) <= pages < (1 << 20):
+                raise AsmError(
+                    "a branch veneer's target is beyond the +-4 GiB "
+                    "reach of adrp")
+            # T2 (host x28) is the unit's scratch register; every branch
+            # site leaves it free (the exits keep their guest offset in
+            # T0 and a refill its slot in T1).
+            out.append(adrp_word(28, pages))
+            out.append(add_imm(28, 28, address & 0xfff))
+            out.append(br(28))
+
         for position in sorted(sp):
             if position > last:
                 out.extend(words[last:position])
@@ -491,18 +522,7 @@ class Assembler:
             here = 4 * len(out)
             if kind == _B:
                 if position in expanded_b:
-                    address = self._address(self._label_index(item[1]))
-                    pages = (address >> 12) - (here >> 12)
-                    if not -(1 << 20) <= pages < (1 << 20):
-                        raise AsmError(
-                            "a branch veneer's target is beyond the +-4 GiB "
-                            "reach of adrp")
-                    # T2 (host x28) is the unit's scratch register; every
-                    # branch site leaves it free (the exits keep their guest
-                    # offset in T0 and a refill its slot in T1).
-                    out.append(adrp_word(28, pages))
-                    out.append(add_imm(28, 28, address & 0xfff))
-                    out.append(br(28))
+                    emit_veneer(item[1], here)
                 else:
                     delta = self._address(self._label_index(item[1])) - here
                     out.append(b_word(delta // 4))
@@ -518,7 +538,14 @@ class Assembler:
                 if kind == _BC:
                     cond, target = item[1], item[2]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(bcond_word(cond ^ 1, 4))
+                        emit_veneer(target, here + 4)
+                    elif position in expanded_b:
+                        # AL and NV have no inverse; the veneer is the
+                        # whole form.
+                        emit_veneer(target, here)
+                    elif not long:
                         out.append(bcond_word(cond, delta // 4))
                     elif cond >= 14:
                         # AL and NV (which AArch64 also takes as always)
@@ -532,7 +559,10 @@ class Assembler:
                 elif kind == _CBZ:
                     rt, target, sf, nz = item[1:]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(cbz_word(rt, 4, sf=sf, nz=not nz))
+                        emit_veneer(target, here + 4)
+                    elif not long:
                         out.append(cbz_word(rt, delta // 4, sf=sf, nz=nz))
                     else:
                         out.append(cbz_word(rt, 2, sf=sf, nz=not nz))
@@ -540,7 +570,10 @@ class Assembler:
                 else:
                     rt, bit, target, nz = item[1:]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(tbz_word(rt, bit, 4, nz=not nz))
+                        emit_veneer(target, here + 4)
+                    elif not long:
                         out.append(tbz_word(rt, bit, delta // 4, nz=nz))
                     else:
                         out.append(tbz_word(rt, bit, 2, nz=not nz))

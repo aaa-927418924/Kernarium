@@ -224,6 +224,24 @@ class AssemblerFarBranchTests(unittest.TestCase):
         address = (pages << 12) + ((second >> 10) & 0xfff)
         self.assertEqual(address, assembler.label_address("far"))
 
+    def test_a_conditional_branch_out_of_reach_is_a_veneer(self) -> None:
+        # The inverted condition skips the three-word veneer; the veneer
+        # carries the original branch to a target beyond +-128 MiB.
+        assembler = A.Assembler()
+        assembler.bcond(0, "far")  # b.eq
+        assembler.data(bytes(4 * ((1 << 25) + 4)))
+        assembler.label("far")
+        assembler.word(A.nop())
+        blob = assembler.resolve()
+        first, second, third, fourth = struct.unpack_from("<4I", blob, 0)
+        self.assertEqual(first, 0x54000081)  # b.ne over the veneer
+        self.assertEqual(second & 0x9f00001f, 0x9000001c)  # adrp x28
+        self.assertEqual(third & 0xffc003ff, 0x9100039c)  # add x28, x28
+        self.assertEqual(fourth, 0xd61f0380)  # br x28
+        pages = ((second >> 5) & 0x7ffff) << 2 | ((second >> 29) & 3)
+        address = (pages << 12) + ((third >> 10) & 0xfff)
+        self.assertEqual(address, assembler.label_address("far"))
+
     def test_an_unconditional_branch_out_of_reach_is_refused(self) -> None:
         # +-128 MiB: a unit larger than that cannot be assembled, and says so.
         with self.assertRaises(A.AsmError) as raised:
