@@ -25,6 +25,16 @@ class NoticeError(Exception):
     pass
 
 
+# A library an APK stores uncompressed is not a file of the image, so the
+# image's NOTICE has no entry of its own for it: its notice is the one the
+# package's native components state. WebView's Chromium library shares the
+# notice of the WebView loader, which the system partition lists.
+APK_NOTICE_FALLBACK = {
+    "/product/app/webview/lib/arm64-v8a/libwebviewchromium.so":
+        "/system/lib64/libwebviewchromium_loader.so",
+}
+
+
 def _xml(data: str) -> dict[str, dict]:
     """path -> {labels, notices}"""
     texts = {m.group(1): html.unescape(m.group(2)) for m in re.finditer(
@@ -98,6 +108,9 @@ def record(root: pathlib.Path, mounts: dict[str, pathlib.Path],
     out = []
     for path in libraries:
         entry = table.get(path)
+        if entry is None:
+            fallback = APK_NOTICE_FALLBACK.get(path)
+            entry = None if fallback is None else table.get(fallback)
         if entry is None or not entry["notices"]:
             raise NoticeError(
                 f"{path}: the image's NOTICE does not list this file")

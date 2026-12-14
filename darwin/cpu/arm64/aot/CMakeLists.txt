@@ -134,6 +134,10 @@ if(UML_AOT_SOURCE STREQUAL "image")
     foreach(_library IN LISTS UML_AOT_LIBRARIES UML_AOT_BOOT_CODE)
         list(APPEND _uml_aot_library_args --library "${_library}")
     endforeach()
+    set(_uml_aot_apk_args)
+    foreach(_library IN LISTS UML_AOT_APK_LIBRARIES)
+        list(APPEND _uml_aot_apk_args --apk-library "${_library}")
+    endforeach()
 
     # Unpack the release's system partition (a Zstandard EROFS image) once.
     set(_uml_aot_extract ${Python3_EXECUTABLE} -B ${_uml_aot_tools}/extract_image.py
@@ -153,8 +157,14 @@ if(UML_AOT_SOURCE STREQUAL "image")
     # A library outside the system partition comes from its own partition (a
     # path under /vendor, /product, /system_ext or /odm) or from an APEX (a path
     # under /apex/<name>); each is unpacked once.
+    # An APK-stored library's container names the partition it lives in.
+    set(_uml_aot_tree_libraries ${UML_AOT_LIBRARIES})
+    foreach(_library IN LISTS UML_AOT_APK_LIBRARIES)
+        string(REGEX REPLACE "!.*$" "" _apk "${_library}")
+        list(APPEND _uml_aot_tree_libraries "${_apk}")
+    endforeach()
     set(_uml_aot_seen)
-    foreach(_library IN LISTS UML_AOT_LIBRARIES)
+    foreach(_library IN LISTS _uml_aot_tree_libraries)
         if(_library MATCHES "^/apex/([^/]+)/")
             set(_name "${CMAKE_MATCH_1}")
             set(_key "apex-${_name}")
@@ -234,6 +244,7 @@ if(UML_AOT_SOURCE STREQUAL "image")
             --root ${_uml_aot_image_dir}/root
             ${_uml_aot_mount_args}
             ${_uml_aot_library_args}
+            ${_uml_aot_apk_args}
             ${_uml_aot_generated_args}
             --release-id "${_uml_aot_release_id}"
             --release-manifest-sha256 "${_uml_aot_release_manifest_sha256}"

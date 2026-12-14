@@ -30,10 +30,13 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${_uml_aot_list}")
 file(STRINGS "${_uml_aot_list}" _uml_aot_list_lines)
 set(_uml_aot_default_libraries)
+set(_uml_aot_default_apk_libraries)
 set(_uml_aot_default_boot)
 foreach(_line IN LISTS _uml_aot_list_lines)
     if(_line MATCHES "^library (/[^ ]+)$")
         list(APPEND _uml_aot_default_libraries "${CMAKE_MATCH_1}")
+    elseif(_line MATCHES "^apk-library (/[^ ]+)$")
+        list(APPEND _uml_aot_default_apk_libraries "${CMAKE_MATCH_1}")
     elseif(_line MATCHES "^boot (/[^ ]+)$")
         list(APPEND _uml_aot_default_boot "${CMAKE_MATCH_1}")
     elseif(NOT _line MATCHES "^(#.*)?$")
@@ -44,6 +47,11 @@ set(UML_AOT_LIBRARIES "" CACHE STRING
     "Libraries of the release to rewrite, as absolute guest paths; empty takes tools/aot/libraries.txt")
 if(NOT UML_AOT_LIBRARIES)
     set(UML_AOT_LIBRARIES ${_uml_aot_default_libraries})
+endif()
+set(UML_AOT_APK_LIBRARIES "" CACHE STRING
+    "Libraries stored in an APK of the release, as APK!ENTRY; empty takes tools/aot/libraries.txt")
+if(NOT UML_AOT_APK_LIBRARIES)
+    set(UML_AOT_APK_LIBRARIES ${_uml_aot_default_apk_libraries})
 endif()
 # Not a cache entry unless a build names it, so a build tree that cached an
 # older list builds the current one too.

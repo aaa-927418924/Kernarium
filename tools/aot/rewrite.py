@@ -19,6 +19,7 @@ __import__("sys").dont_write_bytecode = True
 
 import argparse
 import collections
+from array import array
 import dataclasses
 import hashlib
 import json
@@ -28,6 +29,8 @@ import pathlib
 import re
 import struct
 import sys
+import tempfile
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -548,15 +551,22 @@ class Library:
                           if segment.vaddr <= f.start and
                           f.end <= segment.vaddr + segment.filesz and
                           f.start % 4 == 0 and f.end % 4 == 0]
-        self.covered: set[int] = set()
+        # One byte for each word of the executable segment, and the source
+        # words themselves: a library the size of WebView's Chromium has tens
+        # of millions of words, so a dict and a set of offsets would cost
+        # gigabytes. The arrays cost four and one byte a word.
+        self.covered = bytearray(self.table_words)
+        self.words = memoryview(bytearray(4 * self.table_words)).cast("I")
         for function in self.functions:
-            self.covered.update(range(function.start, function.end, 4))
-        self.words = {}
-        for function in self.functions:
-            data = elf.read_vaddr(function.start, function.end - function.start)
-            for offset in range(0, len(data), 4):
-                self.words[function.start + offset] = struct.unpack_from(
-                    "<I", data, offset)[0]
+            first = (function.start - self.table_base) // 4
+            last = (function.end - self.table_base) // 4
+            if first < 0 or last > self.table_words or first >= last:
+                continue
+            self.covered[first:last] = b"\x01" * (last - first)
+            data = elf.read_vaddr(function.start, function.end -
+                                  function.start)
+            self.words[first:first + len(data) // 4] = memoryview(
+                data).cast("I")
         self.entry_labels: list[int] = []
         self.step_list: list[tuple[int, str]] = []
         # Inlined instructions by "class:mnemonic": where each kind occurs,
@@ -593,6 +603,13 @@ class Library:
             self._plan_runs()
         # One census code per emitted word (see CENSUS).
         self.census = bytearray()
+
+    def word(self, offset: int) -> int:
+        return self.words[(offset - self.table_base) // 4]
+
+    def is_covered(self, offset: int) -> bool:
+        index = (offset - self.table_base) // 4
+        return 0 <= index < self.table_words and self.covered[index] != 0
 
     def _flow(self, word: int, offset: int) -> tuple[str, int | None]:
         """How control leaves an instruction: its kind and direct target."""
@@ -633,33 +650,38 @@ class Library:
         points = {function.start for function in self.functions}
         # Every instruction a direct branch of the library lands on.
         self.branch_targets: set[int] = set()
-        flow: dict[int, tuple[str, int | None]] = {}
-        for offset, word in self.words.items():
-            kind, target = self._flow(word, offset)
-            flow[offset] = (kind, target)
-            if target is not None and target in self.covered and (
-                    kind == "call" or target <= offset):
-                points.add(target)
-            if target is not None and target in self.covered:
-                self.branch_targets.add(target)
-        run: dict[int, int] = {}
-        for offset in sorted(self.words, reverse=True):
-            kind, target = flow[offset]
-            longest = 0
-            successors = []
-            if kind in ("seq", "cond"):
-                successors.append(offset + 4)
-            if kind in ("jump", "cond") and target is not None and \
-                    target > offset:
-                successors.append(target)
-            for successor in successors:
-                if successor in self.covered and successor not in points:
-                    longest = max(longest, run[successor])
-            run[offset] = 1 + longest
-            if offset not in points and run[offset] > RUN_LIMIT:
-                points.add(offset)
-        return {offset: run[offset] for offset in points
-                if offset in self.covered}
+        for function in self.functions:
+            for offset in range(function.start, function.end, 4):
+                kind, target = self._flow(self.word(offset), offset)
+                if target is not None and self.is_covered(target) and (
+                        kind == "call" or target <= offset):
+                    points.add(target)
+                if target is not None and self.is_covered(target):
+                    self.branch_targets.add(target)
+        # The longest run after each word, by word index. The functions are
+        # sorted, so walking them backwards is walking the words from the
+        # last to the first, as the dict the tool used to keep was read.
+        run = array("I", [0]) * self.table_words
+        for function in reversed(self.functions):
+            for offset in range(function.end - 4, function.start - 4, -4):
+                kind, target = self._flow(self.word(offset), offset)
+                longest = 0
+                if kind in ("seq", "cond"):
+                    successor = offset + 4
+                    if self.is_covered(successor) and successor not in points:
+                        longest = max(longest, run[
+                            (successor - self.table_base) // 4])
+                if kind in ("jump", "cond") and target is not None and \
+                        target > offset:
+                    if self.is_covered(target) and target not in points:
+                        longest = max(longest, run[
+                            (target - self.table_base) // 4])
+                value = 1 + longest
+                run[(offset - self.table_base) // 4] = value
+                if offset not in points and value > RUN_LIMIT:
+                    points.add(offset)
+        return {offset: run[(offset - self.table_base) // 4]
+                for offset in points if self.is_covered(offset)}
 
     def _run_member(self, word: int):
         """What a plain load or store with an immediate offset and no
@@ -717,7 +739,6 @@ class Library:
         first instruction. The offsets from the lowest must be reachable by
         the access forms the followers take (a pair's by its scaled
         offset)."""
-        words = self.words
         for function in self.functions:
             current: list = []
 
@@ -727,7 +748,7 @@ class Library:
                 current.clear()
 
             for offset in range(function.start, function.end, 4):
-                member = self._run_member(words[offset])
+                member = self._run_member(self.word(offset))
                 if member is not None and member[5]:
                     # A load of its own base register ends the run before
                     # it, and the next run starts after it.
@@ -790,7 +811,7 @@ class Library:
         return f"L{self.index}MOPS_{key[0]}_{key[1]}_{key[2]}_{key[3]}"
 
     def goto_label(self, target: int) -> str:
-        if target in self.covered:
+        if self.is_covered(target):
             # A target on another text page goes through that page's gate:
             # the page must have matched its stored hash.
             if target // PAGE != self.cur // PAGE:
@@ -1016,7 +1037,7 @@ class Library:
         self.fn_st = []
         last_falls_through = True
         for offset in range(function.start, function.end, 4):
-            word = self.words[offset]
+            word = self.word(offset)
             self.cur = offset
             # Falling into the next page of the function is an edge between
             # pages; branches into the page enter at the labels below.
@@ -3018,6 +3039,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="a library generated for the tests (tools/aot/"
                         "fixture.py), not part of the release; it has no "
                         "licence notice; repeatable")
+    parser.add_argument("--apk-library", action="append", default=[],
+                        metavar="APK!ENTRY",
+                        help="a library stored in an APK of the image (the "
+                        "WebView provider ships its Chromium library "
+                        "uncompressed in webview.apk); the unit is named "
+                        "for the path an extracted APK would use; repeatable")
     parser.add_argument("--release-id", required=True)
     parser.add_argument("--release-manifest-sha256", required=True,
                         help="the SHA-256 of the release's manifest (hex)")
@@ -3060,6 +3087,39 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [(index, path, str(resolve_library(arguments.root, mounts, path)),
              count, runs, tags)
             for index, path in enumerate(arguments.library)]
+    # A library an APK stores uncompressed (the WebView provider) is read
+    # from its zip entry; the unit is named for the path an extracted APK
+    # would give it. The bytes are the library file the guest maps, so the
+    # page hashes bind to the same pages.
+    apk_temp = tempfile.TemporaryDirectory(prefix="aot-apk-")
+    for spec in arguments.apk_library:
+        apk_guest, separator, entry = spec.partition("!")
+        parts = [part for part in entry.split("/") if part]
+        if not separator or not apk_guest.startswith("/") or not parts or \
+                any(part in (".", "..") for part in parts):
+            raise SystemExit(f"rewrite.py: --apk-library: unrecognised "
+                             f"specification: {spec}")
+        resolved = resolve_in_image(arguments.root, mounts, apk_guest)
+        if resolved is None:
+            raise SystemExit(f"rewrite.py: --apk-library: {apk_guest} is "
+                             "not a regular file of the image")
+        apk_host = resolve_library(arguments.root, mounts, resolved)
+        if not apk_host.is_file():
+            raise SystemExit(f"rewrite.py: --apk-library: {apk_guest} is "
+                             "not a regular file of the image")
+        guest = str(pathlib.PurePosixPath(resolved).parent.joinpath(*parts))
+        if guest in arguments.library:
+            raise SystemExit(f"rewrite.py: {guest} is listed twice")
+        try:
+            with zipfile.ZipFile(apk_host) as archive:
+                data = archive.read("/".join(parts))
+        except (zipfile.BadZipFile, KeyError) as error:
+            raise SystemExit(f"rewrite.py: --apk-library: {spec}: "
+                             f"{error}")
+        host = pathlib.Path(apk_temp.name) / f"{len(jobs)}.so"
+        host.write_bytes(data)
+        jobs.append((len(jobs), guest, str(host), count, runs, tags))
+        arguments.library.append(guest)
     for item in arguments.generated:
         guest, _, host = item.partition("=")
         jobs.append((len(jobs), guest, host, count, runs, tags))

@@ -44,7 +44,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ARTIFACT_SCHEMA = 1
 ARTIFACT_FILES = ("artifact.json", "blob.bin", "licences.json", "manifest.json")
@@ -151,18 +151,54 @@ def load_json(path: Path) -> dict:
     return value
 
 
+def apk_library_spec(spec: str) -> tuple[str, str, str]:
+    """The APK path, entry and the library guest path an `apk-library` line
+    names. The entry is a relative zip member; the guest path is where the
+    APK's directory would hold the library if its native libraries were
+    extracted."""
+    apk, separator, entry = spec.partition("!")
+    parts = [part for part in entry.split("/") if part]
+    if not separator or not apk.startswith("/") or not parts or \
+            any(part in (".", "..") for part in parts):
+        fail(f"tools/aot/libraries.txt: unrecognised apk-library line: "
+             f"{spec}")
+    guest = str(PurePosixPath(apk).parent.joinpath(*parts))
+    return apk, "/".join(parts), guest
+
+
+def apk_libraries(repo: Path) -> list[tuple[str, str]]:
+    """The `apk-library` specifications and the guest path of each unit."""
+    out: list[tuple[str, str]] = []
+    for line in (repo / "tools/aot/libraries.txt").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        kind, _, spec = line.partition(" ")
+        if kind == "apk-library":
+            _, _, guest = apk_library_spec(spec)
+            out.append((spec, guest))
+    return out
+
+
 def library_list(repo: Path) -> tuple[list[str], list[str]]:
-    """The libraries and the boot-code patterns of tools/aot/libraries.txt."""
+    """The libraries and the boot-code patterns of tools/aot/libraries.txt.
+    An `apk-library` line contributes the guest path of the unit its entry
+    becomes, the path an extracted APK's native library would have."""
     libraries: list[str] = []
     boot: list[str] = []
     for line in (repo / "tools/aot/libraries.txt").read_text().splitlines():
         if not line or line.startswith("#"):
             continue
         kind, _, path = line.partition(" ")
-        if kind not in ("library", "boot") or not path.startswith("/") or \
-                " " in path:
+        if kind not in ("library", "boot", "apk-library") or \
+                not path.startswith("/") or " " in path:
             fail(f"tools/aot/libraries.txt: unrecognised line: {line}")
-        (libraries if kind == "library" else boot).append(path)
+        if kind == "boot":
+            boot.append(path)
+        elif kind == "apk-library":
+            _, _, guest = apk_library_spec(path)
+            libraries.append(guest)
+        else:
+            libraries.append(path)
     return libraries, boot
 
 
@@ -700,8 +736,13 @@ def build(release: Path, fsck_erofs: Path, out: Path, *,
                    "--system-partition-sha256",
                    identity["system_partition_sha256"],
                    "--out", str(rewritten)]
-        for path in (*libraries, *boot):
+        apk = apk_libraries(repo)
+        apk_paths = {guest for _, guest in apk}
+        for path in (*[path for path in libraries if path not in apk_paths],
+                     *boot):
             command += ["--library", path]
+        for spec, _ in apk:
+            command += ["--apk-library", spec]
         if jobs:
             command += ["--jobs", str(jobs)]
         _run(command)

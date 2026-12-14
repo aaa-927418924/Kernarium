@@ -40,7 +40,13 @@ blob and the framework are generated and never committed.
 
 - `extract_image.py` unpacks the partitions and APEX payloads the libraries
   come from; `licences.py` records, per library, the notice the image itself
-  states (generated beside the framework, not tracked).
+  states (generated beside the framework, not tracked). An `apk-library` line
+  names a library an APK stores uncompressed, as `APK!ENTRY` (the WebView
+  provider's `libwebviewchromium.so`): the rewriter reads the ELF from the zip
+  entry and names the unit for the path an extracted APK would use. The
+  image's NOTICE lists the package's native components but not the zip member,
+  so the WebView unit takes the notice of the loader the system partition
+  lists.
 - `fixture.py` writes the small libraries of the differential test (a
   diagnostics build only): page-edge branches, loops that update one cell,
   and one function per instruction form; and a file shaped like an OAT file
