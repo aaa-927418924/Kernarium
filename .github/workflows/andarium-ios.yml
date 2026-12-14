@@ -35,6 +35,10 @@ on:
           - default
           - legacy
         default: default
+      aot_artifact_url:
+        description: "AOT artifact zip adding WebView's Chromium library (empty keeps the official artifact)"
+        required: false
+        default: "https://github.com/aaa-927418924/Kernarium/releases/download/andarium-aot-webview-1/aot-artifact.zip"
 
 permissions:
   contents: write
@@ -81,6 +85,35 @@ jobs:
           cp -R official/Payload/Andarium.app/Frameworks .build/official-frameworks
           cp -R official/Payload/Andarium.app/andarium-system .build/andarium-system
           rm -rf official
+
+      - name: Build the WebView AOT framework
+        if: ${{ inputs.aot_artifact_url != '' }}
+        env:
+          AOT_ARTIFACT_URL: ${{ inputs.aot_artifact_url }}
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o aot-artifact.zip "$AOT_ARTIFACT_URL"
+          rm -rf .build/aot-artifact
+          mkdir -p .build/aot-artifact
+          unzip -q aot-artifact.zip -d .build/aot-artifact
+          python3 tools/aot/release_artifact.py verify \
+            --artifact .build/aot-artifact
+          cmake -S ci/aot-framework -B build/aot-framework -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DUML_AOT_ARTIFACT_DIR="$PWD/.build/aot-artifact"
+          cmake --build build/aot-framework
+          rm -rf .build/official-frameworks/UmlArm64Aot.framework
+          cp -R build/aot-framework/lib/UmlArm64Aot.framework \
+            .build/official-frameworks/
+          test -f .build/official-frameworks/UmlArm64Aot.framework/UmlArm64Aot
+          test -f .build/official-frameworks/UmlArm64Aot.framework/PrivacyInfo.xcprivacy
+
+      - name: Wrap the frameworks
+        run: |
+          set -euo pipefail
           python3 ci/make-xcframeworks.py \
             .build/official-frameworks .build/kernarium-xcframeworks
 
@@ -180,6 +213,7 @@ jobs:
           BUILD: ${{ inputs.build }}
           DIAGNOSTICS: ${{ inputs.diagnostics }}
           JIT_BACKEND: ${{ inputs.jit_backend }}
+          AOT_ARTIFACT_URL: ${{ inputs.aot_artifact_url }}
         run: |
           set -euo pipefail
           TAG="andarium-${VERSION}-${BUILD}"
@@ -191,6 +225,6 @@ jobs:
               "build/Andarium-${VERSION}-${BUILD}.ipa" \
               "build/Andarium-${VERSION}-${BUILD}.sha256" \
               --title "Andarium ${VERSION} (${BUILD})" \
-              --notes "Source-built Andarium app shell with the official 1.2 runtime frameworks and Android system image. Diagnostics: ${DIAGNOSTICS}. A64 JIT backend: ${JIT_BACKEND}." \
+              --notes "Source-built Andarium app shell with the official 1.2 runtime frameworks and Android system image. Diagnostics: ${DIAGNOSTICS}. A64 JIT backend: ${JIT_BACKEND}. AOT artifact: ${AOT_ARTIFACT_URL:-the official one}." \
               --latest=false
           fi
