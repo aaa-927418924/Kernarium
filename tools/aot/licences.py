@@ -28,9 +28,12 @@ class NoticeError(Exception):
 # A library an APK stores uncompressed is not a file of the image, so the
 # image's NOTICE has no entry of its own for it: its notice is the one the
 # package's native components state. WebView's Chromium library shares the
-# notice of the WebView loader, which the system partition lists.
+# notice of the WebView loader, which the system partition lists; Chrome's
+# libchrome.so is the same Chromium code and takes the same notice.
 APK_NOTICE_FALLBACK = {
     "/product/app/webview/lib/arm64-v8a/libwebviewchromium.so":
+        "/system/lib64/libwebviewchromium_loader.so",
+    "/data/app/com.android.chrome/lib/arm64-v8a/libchrome.so":
         "/system/lib64/libwebviewchromium_loader.so",
 }
 
