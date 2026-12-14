@@ -984,20 +984,45 @@ class Library:
 
     def emit_rows(self, groups) -> None:
         """A row of GROUP_WORDS branches for each of `groups`: one to the
-        native code of each word that has any."""
+        native code of each word that has any.
+
+        The entry table names a row branch by its slot in a fixed row of
+        GROUP_WORDS words, so no branch of a row may grow. Each target goes
+        through a three-word trampoline (adrp/add/br T2) emitted just before
+        the row; the row's own branch is one word and stays in reach. A unit
+        larger than +-128 MiB would otherwise let the assembler grow a row
+        branch into a veneer and shift the row's later slots."""
         asm = self.asm
-        before = len(asm._w)
         self.stats.entry_rows += len(groups)
         for group in groups:
-            asm.label(f"TR{group:x}")
+            entries = []
             for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
                 offset = self.table_base + 4 * word
                 if self.is_covered(offset):
-                    asm.b(self.lab("G" if offset in self.charge else "E",
-                                   offset))
+                    entries.append((word, self.lab(
+                        "G" if offset in self.charge else "E", offset)))
+                else:
+                    entries.append(None)
+            before_tramp = len(asm._w)
+            tramps = {}
+            for entry in entries:
+                if entry is None:
+                    continue
+                word, target = entry
+                tramp = f"L{self.index}RT{group:x}_{word % GROUP_WORDS}"
+                asm.label(tramp)
+                asm.adrp_add(28, target)
+                asm.word(A.br(28))
+                tramps[word] = tramp
+            self.tag("branch", before_tramp)
+            before = len(asm._w)
+            asm.label(f"TR{group:x}")
+            for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
+                if word in tramps:
+                    asm.b(tramps[word])
                 else:
                     asm.word(0)
-        self.tag("table", before)
+            self.tag("table", before)
 
     def fill_entries(self, unit: bytearray, table_at: int,
                      entries: dict[int, int] | None,

@@ -1269,14 +1269,23 @@ class EntryTableTests(unittest.TestCase):
     @staticmethod
     def follow(data: bytes, address: int, rows_from: int) -> int:
         """The native code an entry reaches: itself, or, in the rows after
-        the table, the target of the branch it names."""
+        the table, the slot's branch through its trampoline (adrp/add/br)
+        to the native code."""
         if address < rows_from:
             return address
         (value,) = struct.unpack_from("<I", data, address)
         assert value >> 26 == 0b000101
         delta = value & 0x3ffffff
         delta -= (1 << 26) if delta >> 25 else 0
-        return address + 4 * delta
+        target = address + 4 * delta
+        (first,) = struct.unpack_from("<I", data, target)
+        if (first & 0x9f00001f) == 0x9000001c:  # adrp x28
+            (second,) = struct.unpack_from("<I", data, target + 4)
+            pages = ((first >> 5) & 0x7ffff) << 2 | ((first >> 29) & 3)
+            pages -= (1 << 21) if pages >> 20 else 0
+            low = (second >> 10) & 0xfff
+            return ((target >> 12) + pages) * 4096 + low
+        return target
 
     def long_function_before_a_short_one(self):
         """A function whose stubs (two words for each load) end between the
