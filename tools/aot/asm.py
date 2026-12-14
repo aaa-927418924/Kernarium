@@ -352,10 +352,26 @@ class Assembler:
         # where an unconditional branch became a three-word veneer.
         self._ex: list[int] = []
         self._exb: list[int] = []
+        # The position of each indexed entry label, by its word index. A
+        # library the size of WebView's Chromium has tens of millions of
+        # entry labels; a dict of their names would cost gigabytes, so the
+        # rewriter gives them integer ids and this array holds their words.
+        self._entry: array("I") | None = None
         self._resolved = False
 
+    def reserve_entries(self, count: int) -> None:
+        """Make room for `count` indexed entry labels (word indices)."""
+        self._entry = array("I", [0]) * count
+
     # emission
-    def label(self, name: str) -> None:
+    def label(self, name) -> None:
+        if isinstance(name, int):
+            if self._entry is None:
+                raise AsmError("an indexed label needs reserve_entries")
+            if name in self._pending:
+                raise AsmError(f"duplicate label {name}")
+            self._pending.append(name)
+            return
         if name in self._labels or name in self._pending:
             raise AsmError(f"duplicate label {name}")
         self._pending.append(name)
@@ -364,7 +380,10 @@ class Assembler:
         position = len(self._w)
         if self._pending:
             for name in self._pending:
-                self._labels[name] = position
+                if isinstance(name, int):
+                    self._entry[name] = position
+                else:
+                    self._labels[name] = position
             self._pending.clear()
         return position
 
@@ -412,7 +431,11 @@ class Assembler:
         return 4 * (index + bisect.bisect_left(self._ex, index) +
                     2 * bisect.bisect_left(self._exb, index))
 
-    def _label_index(self, name: str) -> int:
+    def _label_index(self, name) -> int:
+        if isinstance(name, int):
+            if self._entry is None:
+                raise AsmError(f"undefined indexed label {name}")
+            return self._entry[name]
         try:
             return self._labels[name]
         except KeyError:
@@ -527,7 +550,11 @@ class Assembler:
         self._resolved = True
         return out.tobytes()
 
-    def label_address(self, name: str) -> int:
+    def label_index(self, name) -> int:
+        """The label's word index before relaxation expanded anything."""
+        return self._label_index(name)
+
+    def label_address(self, name) -> int:
         return self._address(self._label_index(name))
 
     def end_address(self) -> int:

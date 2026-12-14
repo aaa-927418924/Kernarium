@@ -567,7 +567,6 @@ class Library:
                                   function.start)
             self.words[first:first + len(data) // 4] = memoryview(
                 data).cast("I")
-        self.entry_labels: list[int] = []
         self.step_list: list[tuple[int, str]] = []
         # Inlined instructions by "class:mnemonic": where each kind occurs,
         # so the differential test can start cases at a sample of each.
@@ -804,8 +803,21 @@ class Library:
             census[start:end] = census[start:end].replace(
                 b"\0", bytes((CENSUS_CODE[kind],)))
 
-    def lab(self, kind: str, value: int) -> str:
+    def lab(self, kind: str, value: int):
+        # E is an entry label for every instruction: the assembler stores
+        # its position in an array by the word's index, not in a dict of
+        # tens of millions of names. G (a charge point) is rare enough to
+        # keep a name.
+        if kind == "E":
+            return (value - self.table_base) // 4
         return f"L{self.index}{kind}{value:x}"
+
+    @property
+    def entry_labels(self):
+        """Every source word with an entry, in function order (for tests and
+        the table that names them). The list is not materialized."""
+        for function in self.functions:
+            yield from range(function.start, function.end, 4)
 
     def mops_label(self, key: tuple[str, int, int, int]) -> str:
         return f"L{self.index}MOPS_{key[0]}_{key[1]}_{key[2]}_{key[3]}"
@@ -876,6 +888,7 @@ class Library:
         page) only find the library in the blob's hash.
         """
         asm = self.asm = A.Assembler()
+        asm.reserve_entries(self.table_words)
         self.xb_emitted = {}
         self.refill_used = set()
         asm.label("UNIT")
@@ -901,7 +914,6 @@ class Library:
         self.tag("src", before)
         # The rows come last: a group the estimate missed gets its row after
         # the layout is known, and no address before them moves.
-        self.entry_set = set(self.entry_labels)
         rows = self.estimate_rows()
         emitted: set[int] = set()
         while True:
@@ -909,12 +921,9 @@ class Library:
             emitted |= rows
             unit = bytearray(asm.resolve())
             table_at = asm.label_address("TAB")
-            entries = {offset: asm.label_address(
-                self.lab("G" if offset in self.charge else "E", offset))
-                for offset in self.entry_labels}
             rows_at = {group: asm.label_address(f"TR{group:x}")
                        for group in emitted}
-            missing = self.fill_entries(unit, table_at, entries, rows_at)
+            missing = self.fill_entries(unit, table_at, None, rows_at)
             if not missing:
                 break
             rows |= missing
@@ -958,18 +967,18 @@ class Library:
         within ENTRY_SLACK words of the reach."""
         asm = self.asm
         asm._here()
-        labels = asm._labels
         limit = ENTRY_REACH // 4 - ENTRY_SLACK
         low: dict[int, int] = {}
         high: dict[int, int] = {}
-        for offset in self.entry_labels:
-            group = (offset - self.table_base) // (4 * GROUP_WORDS)
-            at = labels[self.lab("G" if offset in self.charge else "E",
-                                 offset)]
-            if group not in low or at < low[group]:
-                low[group] = at
-            if at > high.get(group, 0):
-                high[group] = at
+        for function in self.functions:
+            for offset in range(function.start, function.end, 4):
+                group = (offset - self.table_base) // (4 * GROUP_WORDS)
+                at = asm.label_index(
+                    self.lab("G" if offset in self.charge else "E", offset))
+                if group not in low or at < low[group]:
+                    low[group] = at
+                if at > high.get(group, 0):
+                    high[group] = at
         return {group for group, first in low.items()
                 if high[group] - first > limit}
 
@@ -977,14 +986,13 @@ class Library:
         """A row of GROUP_WORDS branches for each of `groups`: one to the
         native code of each word that has any."""
         asm = self.asm
-        have = self.entry_set
         before = len(asm._w)
         self.stats.entry_rows += len(groups)
         for group in groups:
             asm.label(f"TR{group:x}")
             for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
                 offset = self.table_base + 4 * word
-                if offset in have:
+                if self.is_covered(offset):
                     asm.b(self.lab("G" if offset in self.charge else "E",
                                    offset))
                 else:
@@ -992,14 +1000,56 @@ class Library:
         self.tag("table", before)
 
     def fill_entries(self, unit: bytearray, table_at: int,
-                     entries: dict[int, int],
+                     entries: dict[int, int] | None,
                      rows: dict[int, int] | None = None) -> set[int]:
         """Write the records of the words in `entries` (a source offset to
         the unit offset of its native code) at `table_at`; `rows` gives the
         unit offset of each group's row. Returns the groups that have no row
         and whose entries lie too far apart for one: nothing is written for
-        them."""
+        them. With `entries` omitted, the words and their addresses are read
+        from the library's entry labels group by group: a WebView-sized
+        library cannot hold a dict of all of them."""
         rows = rows or {}
+        if entries is None:
+            missing = set()
+            for group in range(self.table_groups()):
+                record = table_at + GROUP_RECORD * group
+                first = group * GROUP_WORDS
+                last = min(first + GROUP_WORDS, self.table_words)
+                items = []
+                low = None
+                high = None
+                for word in range(first, last):
+                    offset = self.table_base + 4 * word
+                    if not self.is_covered(offset):
+                        continue
+                    address = self.asm.label_address(
+                        self.lab("G" if offset in self.charge else "E",
+                                 offset))
+                    items.append((word, address))
+                    if low is None or address < low:
+                        low = address
+                    if high is None or address > high:
+                        high = address
+                if not items:
+                    continue
+                if group in rows:
+                    struct.pack_into("<i", unit, record + GROUP_WORDS,
+                                     rows[group] - 4 - record)
+                    for word, _ in items:
+                        unit[record + word % GROUP_WORDS] = \
+                            word % GROUP_WORDS + 1
+                    continue
+                if high - low > ENTRY_REACH:
+                    missing.add(group)
+                    continue
+                anchor = low - 4
+                struct.pack_into("<i", unit, record + GROUP_WORDS,
+                                 anchor - record)
+                for word, address in items:
+                    unit[record + word % GROUP_WORDS] = \
+                        (address - anchor) // 4
+            return missing
         groups: dict[int, list[tuple[int, int]]] = collections.defaultdict(
             list)
         for offset, address in entries.items():
@@ -1066,7 +1116,6 @@ class Library:
                 self._count_run(self.runs[offset])
             elif self.count_runs and offset in self.run_follower:
                 self._count_member()
-            self.entry_labels.append(offset)
             self.stats.instructions += 1
             last_falls_through = self._emit_instruction(offset, word)
         if last_falls_through:
