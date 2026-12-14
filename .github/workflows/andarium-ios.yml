@@ -24,6 +24,17 @@ on:
         description: "Create a GitHub release with the IPA"
         type: boolean
         default: true
+      diagnostics:
+        description: "Enable runtime diagnostics (GPU frame stats)"
+        type: boolean
+        default: false
+      jit_backend:
+        description: "A64 JIT backend"
+        type: choice
+        options:
+          - default
+          - legacy
+        default: default
 
 permissions:
   contents: write
@@ -89,8 +100,17 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           BUILD: ${{ inputs.build }}
+          DIAGNOSTICS: ${{ inputs.diagnostics }}
+          JIT_BACKEND: ${{ inputs.jit_backend }}
         run: |
           set -euo pipefail
+          SWIFT_FLAGS=""
+          if [ "$DIAGNOSTICS" = "true" ]; then
+            SWIFT_FLAGS="-DANDARIUM_DIAGNOSTICS"
+          fi
+          if [ "$JIT_BACKEND" = "legacy" ]; then
+            SWIFT_FLAGS="$SWIFT_FLAGS -DANDARIUM_JIT_LEGACY"
+          fi
           xcodebuild \
             -project Andarium/Andarium.xcodeproj \
             -scheme Andarium \
@@ -104,6 +124,7 @@ jobs:
             PRODUCT_BUNDLE_IDENTIFIER=com.imxieyi.andarium \
             MARKETING_VERSION="$VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD" \
+            OTHER_SWIFT_FLAGS="$SWIFT_FLAGS" \
             build
 
       - name: Package and ad-hoc sign the IPA
@@ -157,6 +178,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           BUILD: ${{ inputs.build }}
+          DIAGNOSTICS: ${{ inputs.diagnostics }}
+          JIT_BACKEND: ${{ inputs.jit_backend }}
         run: |
           set -euo pipefail
           TAG="andarium-${VERSION}-${BUILD}"
@@ -168,6 +191,6 @@ jobs:
               "build/Andarium-${VERSION}-${BUILD}.ipa" \
               "build/Andarium-${VERSION}-${BUILD}.sha256" \
               --title "Andarium ${VERSION} (${BUILD})" \
-              --notes "Source-built Andarium app shell with the official 1.2 runtime frameworks and Android system image." \
+              --notes "Source-built Andarium app shell with the official 1.2 runtime frameworks and Android system image. Diagnostics: ${DIAGNOSTICS}. A64 JIT backend: ${JIT_BACKEND}." \
               --latest=false
           fi
