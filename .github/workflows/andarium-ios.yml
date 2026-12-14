@@ -1,0 +1,173 @@
+name: Andarium iOS IPA (bootstrap)
+
+# Draft workflow for review. It builds the Andarium app shell from source on a
+# GitHub-hosted macOS 27 runner with Xcode 27.2, reusing the official 1.2
+# runtime frameworks and Android system image. The result is an ad-hoc signed
+# IPA with the official bundle identifier and a bumped version.
+#
+# The workflow lives on the fork's main branch. The source branch
+# `andarium-optimized` is based on the upstream tag `andarium-1.2` and carries
+# ci/make-xcframeworks.py and ci/check-ipa.py.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "CFBundleShortVersionString"
+        required: true
+        default: "1.2.1"
+      build:
+        description: "CFBundleVersion"
+        required: true
+        default: "20"
+      make_release:
+        description: "Create a GitHub release with the IPA"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - name: Check out the optimization branch
+        uses: actions/checkout@v4
+        with:
+          ref: andarium-optimized
+          fetch-depth: 1
+
+      - name: Select Xcode 27.2
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Show tools and disk
+        run: |
+          set -euo pipefail
+          cmake --version | head -1
+          ninja --version
+          python3 --version
+          df -h
+
+      - name: Download the official 1.2 IPA
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o official.ipa \
+            https://github.com/imxieyi/Kernarium/releases/download/andarium-1.2/Andarium-1.2-19.ipa
+          echo "c15d8135aad2e93c397937fca03adb19c67a17e72ffbc9d1d44f7c1d3a0a43d7  official.ipa" | shasum -a 256 -c -
+          unzip -q official.ipa -d official
+          rm official.ipa
+
+      - name: Stage official frameworks and system image
+        run: |
+          set -euo pipefail
+          mkdir -p .build
+          cp -R official/Payload/Andarium.app/Frameworks .build/official-frameworks
+          cp -R official/Payload/Andarium.app/andarium-system .build/andarium-system
+          rm -rf official
+          python3 ci/make-xcframeworks.py \
+            .build/official-frameworks .build/kernarium-xcframeworks
+
+      - name: Add local build configuration
+        run: |
+          set -euo pipefail
+          cat > GuestHost/Config/Update.local.xcconfig <<'EOF'
+          DEVELOPER_UPDATE_HOST = raw.githubusercontent.com
+          DEVELOPER_UPDATE_PATH = /imxieyi/Kernarium/main/sideload/source.json
+          DEVELOPER_UPDATE_LINK_HOSTS = github.com
+          EOF
+          cat > Andarium/Config/Feedback.local.xcconfig <<'EOF'
+          FEEDBACK_RECEIVER = feedback-a@kernarium.com
+          EOF
+
+      - name: Build the app
+        env:
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Andarium/Andarium.xcodeproj \
+            -scheme Andarium \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM= \
+            PRODUCT_BUNDLE_IDENTIFIER=com.imxieyi.andarium \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD" \
+            build
+
+      - name: Package and ad-hoc sign the IPA
+        env:
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release-iphoneos/Andarium.app"
+          test -d "$APP"
+          test -d "$APP/Frameworks"
+          test -d "$APP/andarium-system"
+
+          mkdir -p build/ipa/Payload
+          ditto "$APP" "build/ipa/Payload/Andarium.app"
+
+          cat > build/entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.developer.kernel.extended-virtual-addressing</key>
+            <true/>
+            <key>com.apple.developer.kernel.increased-memory-limit</key>
+            <true/>
+            <key>get-task-allow</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          for framework in "build/ipa/Payload/Andarium.app/Frameworks"/*.framework; do
+            test -d "$framework" || continue
+            codesign --force --sign - "$framework"
+          done
+
+          codesign --force --sign - \
+            --entitlements build/entitlements.plist \
+            --generate-entitlement-der \
+            "build/ipa/Payload/Andarium.app"
+
+          (cd build/ipa && zip -qry "../Andarium-${VERSION}-${BUILD}.ipa" Payload)
+          python3 ci/check-ipa.py \
+            "build/Andarium-${VERSION}-${BUILD}.ipa" "$VERSION" "$BUILD"
+          shasum -a 256 "build/Andarium-${VERSION}-${BUILD}.ipa" \
+            | tee "build/Andarium-${VERSION}-${BUILD}.sha256"
+
+      - name: Create a release
+        if: ${{ inputs.make_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          TAG="andarium-${VERSION}-${BUILD}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "build/Andarium-${VERSION}-${BUILD}.ipa" --clobber
+            gh release upload "$TAG" "build/Andarium-${VERSION}-${BUILD}.sha256" --clobber
+          else
+            gh release create "$TAG" \
+              "build/Andarium-${VERSION}-${BUILD}.ipa" \
+              "build/Andarium-${VERSION}-${BUILD}.sha256" \
+              --title "Andarium ${VERSION} (${BUILD})" \
+              --notes "Source-built Andarium app shell with the official 1.2 runtime frameworks and Android system image." \
+              --latest=false
+          fi
