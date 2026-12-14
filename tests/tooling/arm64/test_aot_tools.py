@@ -207,6 +207,23 @@ class AssemblerFarBranchTests(unittest.TestCase):
         self.assertEqual(first & 15, 1)  # b.ne over the branch
         self.assertEqual(second >> 26, 0b000101)
 
+    def test_an_unconditional_branch_out_of_reach_is_a_veneer(self) -> None:
+        # A unit larger than +-128 MiB keeps its direct branches: the
+        # assembler replaces one with adrp/add/br through the scratch T2.
+        assembler = A.Assembler()
+        assembler.b("far")
+        assembler.data(bytes(4 * (1 << 25)))
+        assembler.label("far")
+        assembler.word(A.nop())
+        blob = assembler.resolve()
+        first, second, third = struct.unpack_from("<3I", blob, 0)
+        self.assertEqual(first & 0x9f00001f, 0x9000001c)  # adrp x28
+        self.assertEqual(second & 0xffc003ff, 0x9100039c)  # add x28, x28
+        self.assertEqual(third, 0xd61f0380)  # br x28
+        pages = ((first >> 5) & 0x7ffff) << 2 | ((first >> 29) & 3)
+        address = (pages << 12) + ((second >> 10) & 0xfff)
+        self.assertEqual(address, assembler.label_address("far"))
+
     def test_an_unconditional_branch_out_of_reach_is_refused(self) -> None:
         # +-128 MiB: a unit larger than that cannot be assembled, and says so.
         with self.assertRaises(A.AsmError) as raised:

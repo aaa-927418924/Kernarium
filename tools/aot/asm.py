@@ -348,7 +348,10 @@ class Assembler:
         self._sp: dict[int, tuple] = {}
         self._labels: dict[str, int] = {}
         self._pending: list[str] = []
+        # Positions where a conditional branch was relaxed by one word, and
+        # where an unconditional branch became a three-word veneer.
         self._ex: list[int] = []
+        self._exb: list[int] = []
         self._resolved = False
 
     # emission
@@ -406,7 +409,8 @@ class Assembler:
 
     # layout
     def _address(self, index: int) -> int:
-        return 4 * (index + bisect.bisect_left(self._ex, index))
+        return 4 * (index + bisect.bisect_left(self._ex, index) +
+                    2 * bisect.bisect_left(self._exb, index))
 
     def _label_index(self, name: str) -> int:
         try:
@@ -420,25 +424,39 @@ class Assembler:
         sp = self._sp
         labels = self._labels
         expanded: set[int] = set()
+        expanded_b: set[int] = set()
         while True:
             self._ex = sorted(expanded)
-            ex = self._ex
+            self._exb = sorted(expanded_b)
             added = False
             for position, item in sp.items():
                 kind = item[0]
-                if kind == _B or kind == _ADRP or position in expanded:
+                if kind == _ADRP or position in expanded or \
+                        position in expanded_b:
                     continue
-                target = item[3] if kind == _TBZ else item[2]
+                if kind == _B:
+                    target = item[1]
+                elif kind == _TBZ:
+                    target = item[3]
+                else:
+                    target = item[2]
                 index = self._label_index(target)
-                delta = (index + bisect.bisect_left(ex, index) -
-                         position - bisect.bisect_left(ex, position)) * 4
+                delta = self._address(index) - self._address(position)
+                if kind == _B:
+                    # A branch whose target is beyond the +-128 MiB reach
+                    # becomes adrp/add/br, three words in place of one.
+                    if not -(1 << 27) <= delta < (1 << 27):
+                        expanded_b.add(position)
+                        added = True
+                    continue
                 reach = 1 << (15 if kind == _TBZ else 20)
                 if not -reach <= delta < reach:
                     expanded.add(position)
                     added = True
             if not added:
                 break
-        self._ex = ex = sorted(expanded)
+        self._ex = sorted(expanded)
+        self._exb = sorted(expanded_b)
         out = array("I")
         words = self._w
         last = 0
@@ -449,8 +467,22 @@ class Assembler:
             kind = item[0]
             here = 4 * len(out)
             if kind == _B:
-                delta = self._address(self._label_index(item[1])) - here
-                out.append(b_word(delta // 4))
+                if position in expanded_b:
+                    address = self._address(self._label_index(item[1]))
+                    pages = (address >> 12) - (here >> 12)
+                    if not -(1 << 20) <= pages < (1 << 20):
+                        raise AsmError(
+                            "a branch veneer's target is beyond the +-4 GiB "
+                            "reach of adrp")
+                    # T2 (host x28) is the unit's scratch register; every
+                    # branch site leaves it free (the exits keep their guest
+                    # offset in T0 and a refill its slot in T1).
+                    out.append(adrp_word(28, pages))
+                    out.append(add_imm(28, 28, address & 0xfff))
+                    out.append(br(28))
+                else:
+                    delta = self._address(self._label_index(item[1])) - here
+                    out.append(b_word(delta // 4))
                 last = position + 1
             elif kind == _ADRP:
                 rd, target = item[1], item[2]
