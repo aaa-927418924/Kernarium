@@ -189,8 +189,12 @@ public enum BugReportAttachments {
     public static let stallReport = "andarium/stalls.txt"
     public static let networkReport = "andarium/network.txt"
     public static let cameraReport = "andarium/camera.txt"
+    /// The diagnostic build's runtime console, when one wrote it.
+    public static let diagnosticsLog = "andarium-diagnostics.log"
     /// The most of one MetricKit report that is kept, copied or read.
     public static let maximumMetricKitBytes = 1 << 20
+    /// The most of the diagnostic console that is kept and copied.
+    public static let maximumDiagnosticsLogBytes = 1 << 20
 
     /// `includingEarlierRun` is the caller's word that `earlier-run.txt` is
     /// this process's own: a launch drops or files an older process's
@@ -242,6 +246,14 @@ public enum BugReportAttachments {
         }
         if let report = cameraStills(previous: previous, current: latest) {
             entries.append(.init(name: cameraReport, data: Data(DiagnosticRedaction.redact(report, containers: containers).utf8)))
+        }
+        if let text = BoundedFile.text(
+            diagnostics.appendingPathComponent(diagnosticsLog), limit: maximumDiagnosticsLogBytes) {
+            entries.append(.init(
+                name: "andarium/diagnostics.log",
+                data: BoundedFile.capped(
+                    DiagnosticRedaction.redact(text, containers: containers),
+                    to: maximumDiagnosticsLogBytes)))
         }
         entries.append(contentsOf: guest)
         let metrics = diagnostics.appendingPathComponent(metricKitDirectory)
