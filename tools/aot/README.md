@@ -26,7 +26,12 @@ layout at build time.
   without entries run in the engine.
 - Paths in `--library` resolve strictly inside the unpacked image root; a path
   listed twice or two paths with identical bytes are refused because units bind
-  by page content.
+  by page content. An `apk-library` line names a library an APK stores
+  uncompressed, as `APK!ENTRY` (the WebView provider's `libwebviewchromium.so`):
+  the rewriter reads the ELF from the zip entry and names the unit for the
+  path an extracted APK would use. The image's NOTICE lists the package's
+  native components but not the zip member, so the unit takes the notice of
+  the loader the system partition lists.
 - Both engines require host `FEAT_DotProd` and `FEAT_SHA512` for the
   accepted AOT artifact.
 - The blob magic identifies incompatible changes to the layout or host

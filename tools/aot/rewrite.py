@@ -19,6 +19,7 @@ __import__("sys").dont_write_bytecode = True
 
 import argparse
 import collections
+from array import array
 import dataclasses
 import hashlib
 import itertools
@@ -29,6 +30,8 @@ import pathlib
 import re
 import struct
 import sys
+import tempfile
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -747,21 +750,27 @@ class Library:
                           if segment.vaddr <= f.start and
                           f.end <= segment.vaddr + segment.filesz and
                           f.start % 4 == 0 and f.end % 4 == 0]
-        self.covered: set[int] = set()
+        # One byte for each word of the executable segment, and the source
+        # words themselves: a WebView-sized library has tens of millions of
+        # words, so a dict and a set of offsets would cost gigabytes. The
+        # arrays cost four and one byte a word.
+        self.covered = bytearray(self.table_words)
+        self.words = memoryview(bytearray(4 * self.table_words)).cast("I")
         for function in self.functions:
-            self.covered.update(range(function.start, function.end, 4))
-        self.words = {}
-        for function in self.functions:
-            data = elf.read_vaddr(function.start, function.end - function.start)
-            for offset in range(0, len(data), 4):
-                self.words[function.start + offset] = struct.unpack_from(
-                    "<I", data, offset)[0]
+            first = (function.start - self.table_base) // 4
+            last = (function.end - self.table_base) // 4
+            if first < 0 or last > self.table_words or first >= last:
+                continue
+            self.covered[first:last] = b"\x01" * (last - first)
+            data = elf.read_vaddr(function.start, function.end -
+                                  function.start)
+            self.words[first:first + len(data) // 4] = memoryview(
+                data).cast("I")
         self.i8mm_ranges = i8mm_symbol_ranges(elf) if (
             name in I8MM_DISPATCHED or i8mm_dispatched) else []
         self.text_coverage = self._cover_unsized_text()
         self.i8mm_native: list[int] = []
         self.i8mm_stepped: list[int] = []
-        self.entry_labels: list[int] = []
         self.step_list: list[tuple[int, str]] = []
         # Inlined instructions by "class:mnemonic": where each kind occurs,
         # so the differential test can start cases at a sample of each.
@@ -797,6 +806,20 @@ class Library:
             self._plan_runs()
         # One census code per emitted word (see CENSUS).
         self.census = bytearray()
+
+    def word(self, offset: int) -> int:
+        return self.words[(offset - self.table_base) // 4]
+
+    def is_covered(self, offset: int) -> bool:
+        index = (offset - self.table_base) // 4
+        return 0 <= index < self.table_words and self.covered[index] != 0
+
+    @property
+    def entry_labels(self):
+        """Every source word with an entry, in function order (for tests and
+        the table that names them). The list is not materialized."""
+        for function in self.functions:
+            yield from range(function.start, function.end, 4)
 
     def _flow(self, word: int, offset: int) -> tuple[str, int | None]:
         """How control leaves an instruction: its kind and direct target."""
@@ -846,7 +869,7 @@ class Library:
                 self.segment.vaddr <= low <= high <=
                 self.segment.vaddr + self.segment.filesz):
             return {"bytes": size, "reason": "invalid text bounds"}
-        baseline = sum(at in self.covered for at in range(low, high, 4)) * 4
+        baseline = sum(self.is_covered(at) for at in range(low, high, 4)) * 4
         if ".eh_frame" not in self.elf.sections:
             # Boot OAT methods keep the exact ranges given by their symbols.
             return {"bytes": size, "baseline_bytes": baseline,
@@ -865,7 +888,7 @@ class Library:
                 mapping[address].add(name[:2])
             if kind != elf64.STT_FUNC or address % 4:
                 continue
-            if length == 0 or address in self.covered:
+            if length == 0 or self.is_covered(address):
                 starts.add(address)
             if name.endswith(b".cfi_jt") and length >= 8 and address + 8 <= high:
                 bti, branch = struct.unpack_from("<II", source, address - low)
@@ -903,7 +926,7 @@ class Library:
                     marks[index] = unknown
                     break
                 marks[index] = seen
-                old = offset in self.covered
+                old = self.is_covered(offset)
                 if not old:
                     added[offset] = word
                 cls, mnemonic = encoding.decode_class, encoding.mnemonic
@@ -932,7 +955,7 @@ class Library:
                 if flow == "seq" and ("branch" in cls or cls == "exception"):
                     break
                 offset += 4
-                if old and offset not in self.covered:
+                if old and not self.is_covered(offset):
                     break
 
         if conflicted:
@@ -940,7 +963,7 @@ class Library:
             # before its load. Discard the entire extension in that case.
             added.clear()
         def omission(at):
-            if at in self.covered or at in added:
+            if self.is_covered(at) or at in added:
                 return None
             mark = marks[(at - low) // 4]
             if mark == data:
@@ -973,8 +996,10 @@ class Library:
                 pass
             ranges.append(elf64.Function(first, last + 4))
         self.functions = sorted(self.functions + ranges, key=lambda f: f.start)
-        self.words.update(added)
-        self.covered.update(added)
+        for offset, word in added.items():
+            index = (offset - self.table_base) // 4
+            self.words[index] = word
+            self.covered[index] = 1
         return {"bytes": size, "baseline_bytes": baseline,
                 "added_bytes": len(added) * 4, "omitted": omitted,
                 "omitted_totals": omitted_totals}
@@ -998,33 +1023,38 @@ class Library:
         points = {function.start for function in self.functions}
         # Every instruction a direct branch of the library lands on.
         self.branch_targets: set[int] = set()
-        flow: dict[int, tuple[str, int | None]] = {}
-        for offset, word in self.words.items():
-            kind, target = self._flow(word, offset)
-            flow[offset] = (kind, target)
-            if target is not None and target in self.covered and (
-                    kind == "call" or target <= offset):
-                points.add(target)
-            if target is not None and target in self.covered:
-                self.branch_targets.add(target)
-        run: dict[int, int] = {}
-        for offset in sorted(self.words, reverse=True):
-            kind, target = flow[offset]
-            longest = 0
-            successors = []
-            if kind in ("seq", "cond"):
-                successors.append(offset + 4)
-            if kind in ("jump", "cond") and target is not None and \
-                    target > offset:
-                successors.append(target)
-            for successor in successors:
-                if successor in self.covered and successor not in points:
-                    longest = max(longest, run[successor])
-            run[offset] = 1 + longest
-            if offset not in points and run[offset] > RUN_LIMIT:
-                points.add(offset)
-        return {offset: run[offset] for offset in points
-                if offset in self.covered}
+        for function in self.functions:
+            for offset in range(function.start, function.end, 4):
+                kind, target = self._flow(self.word(offset), offset)
+                if target is not None and self.is_covered(target) and (
+                        kind == "call" or target <= offset):
+                    points.add(target)
+                if target is not None and self.is_covered(target):
+                    self.branch_targets.add(target)
+        # The longest run after each word, by word index. The functions are
+        # sorted, so walking them backwards is walking the words from the
+        # last to the first, as the dict the tool used to keep was read.
+        run = array("I", [0]) * self.table_words
+        for function in reversed(self.functions):
+            for offset in range(function.end - 4, function.start - 4, -4):
+                kind, target = self._flow(self.word(offset), offset)
+                longest = 0
+                if kind in ("seq", "cond"):
+                    successor = offset + 4
+                    if self.is_covered(successor) and successor not in points:
+                        longest = max(longest, run[
+                            (successor - self.table_base) // 4])
+                if kind in ("jump", "cond") and target is not None and \
+                        target > offset:
+                    if self.is_covered(target) and target not in points:
+                        longest = max(longest, run[
+                            (target - self.table_base) // 4])
+                value = 1 + longest
+                run[(offset - self.table_base) // 4] = value
+                if offset not in points and value > RUN_LIMIT:
+                    points.add(offset)
+        return {offset: run[(offset - self.table_base) // 4]
+                for offset in points if self.is_covered(offset)}
 
     def _run_member(self, word: int):
         """What a plain load or store with an immediate offset and no
@@ -1082,7 +1112,6 @@ class Library:
         first instruction. The offsets from the lowest must be reachable by
         the access forms the followers take (a pair's by its scaled
         offset)."""
-        words = self.words
         for function in self.functions:
             current: list = []
 
@@ -1092,7 +1121,7 @@ class Library:
                 current.clear()
 
             for offset in range(function.start, function.end, 4):
-                member = self._run_member(words[offset])
+                member = self._run_member(self.word(offset))
                 if member is not None and member[5]:
                     # A load of its own base register ends the run before
                     # it, and the next run starts after it.
@@ -1148,14 +1177,20 @@ class Library:
             census[start:end] = census[start:end].replace(
                 b"\0", bytes((CENSUS_CODE[kind],)))
 
-    def lab(self, kind: str, value: int) -> str:
+    def lab(self, kind: str, value: int):
+        # E is an entry label for every instruction: the assembler stores
+        # its position in an array by the word's index, not in a dict of
+        # tens of millions of names. G (a charge point) is rare enough to
+        # keep a name.
+        if kind == "E":
+            return (value - self.table_base) // 4
         return f"L{self.index}{kind}{value:x}"
 
     def mops_label(self, key: tuple[str, int, int, int]) -> str:
         return f"L{self.index}MOPS_{key[0]}_{key[1]}_{key[2]}_{key[3]}"
 
-    def goto_label(self, target: int) -> str:
-        if target in self.covered:
+    def goto_label(self, target: int):
+        if self.is_covered(target):
             # A target on another text page goes through that page's gate:
             # the page must have matched its stored hash.
             if target // PAGE != self.cur // PAGE:
@@ -1164,7 +1199,7 @@ class Library:
             return self.direct_label(target)
         return self.xb_ref(target)
 
-    def direct_label(self, target: int) -> str:
+    def direct_label(self, target: int):
         # The branch charges the budget where the target is a charge point.
         return self.lab("G" if target in self.charge else "E", target)
 
@@ -1220,6 +1255,7 @@ class Library:
         page) only find the library in the blob's hash.
         """
         asm = self.asm = A.Assembler()
+        asm.reserve_entries(self.table_words)
         self.i8mm_native.clear()
         self.i8mm_stepped.clear()
         self.xb_emitted = {}
@@ -1237,30 +1273,51 @@ class Library:
         before = len(asm._w)
         emit_refill_stubs(asm, self)
         self.tag("stub.refill", before)
-        before = len(asm._w)
-        asm.label("TAB")
-        asm.data(bytes(self.table_bytes()))
-        self.tag("table", before)
-        asm.label("SRC")
-        before = len(asm._w)
-        asm.data(page_hashes(source))
-        self.tag("src", before)
-        # The rows come last: a group the estimate missed gets its row after
-        # the layout is known, and no address before them moves.
-        self.entry_set = set(self.entry_labels)
+
+        # The rows, their trampolines, the entry table and the page hashes
+        # are emitted after the fixed prefix. If the exact layout finds a
+        # group the estimate missed, the suffix is rebuilt from here, so the
+        # final unit does not depend on the estimate.
+        asm._here()
+        prefix_words = len(asm._w)
+        prefix_sp = len(asm._sp)
+        prefix_labels = len(asm._labels)
+        prefix_census = len(self.census)
+        saved_rows = self.stats.entry_rows
+        saved_words = dict(self.stats.words)
         rows = self.estimate_rows()
-        emitted: set[int] = set()
+        first = True
         while True:
-            self.emit_rows(sorted(rows - emitted))
-            emitted |= rows
+            if not first:
+                del asm._w[prefix_words:]
+                for position in list(asm._sp)[prefix_sp:]:
+                    del asm._sp[position]
+                for name in list(asm._labels)[prefix_labels:]:
+                    del asm._labels[name]
+                del self.census[prefix_census:]
+                self.stats.entry_rows = saved_rows
+                self.stats.words = dict(saved_words)
+                asm._resolved = False
+            first = False
+            # A row branch targets a three-word trampoline emitted in the
+            # code region before TAB: the branch stays in its fixed row
+            # slot even for far targets, and the row check sees a branch
+            # into the unit's code.
+            self.emit_trampolines(rows)
+            before = len(asm._w)
+            asm.label("TAB")
+            asm.data(bytes(self.table_bytes()))
+            self.tag("table", before)
+            asm.label("SRC")
+            before = len(asm._w)
+            asm.data(page_hashes(source))
+            self.tag("src", before)
+            self.emit_rows(rows)
             unit = bytearray(asm.resolve())
             table_at = asm.label_address("TAB")
-            entries = {offset: asm.label_address(
-                self.lab("G" if offset in self.charge else "E", offset))
-                for offset in self.entry_labels}
             rows_at = {group: asm.label_address(f"TR{group:x}")
-                       for group in emitted}
-            missing = self.fill_entries(unit, table_at, entries, rows_at)
+                       for group in rows}
+            missing = self.fill_entries(unit, table_at, None, rows_at)
             if not missing:
                 break
             rows |= missing
@@ -1277,7 +1334,7 @@ class Library:
                 "unit have no census kind")
         return {"unit": bytes(unit), "table_at": table_at,
                 "table_region": self.table_bytes() +
-                4 * GROUP_WORDS * len(emitted),
+                4 * GROUP_WORDS * len(rows),
                 "hashes_at": asm.label_address("SRC")}
 
     # ---- the entry table ----------------------------------------------------
@@ -1298,54 +1355,114 @@ class Library:
     def table_bytes(self) -> int:
         return GROUP_RECORD * self.table_groups()
 
+    def _entry_label(self, offset: int):
+        return self.lab("G" if offset in self.charge else "E", offset)
+
     def estimate_rows(self) -> set[int]:
         """The groups that get a row before the layout is known: those whose
         entries, not counting the words that relaxing a branch will add, lie
         within ENTRY_SLACK words of the reach."""
         asm = self.asm
         asm._here()
-        labels = asm._labels
         limit = ENTRY_REACH // 4 - ENTRY_SLACK
         low: dict[int, int] = {}
         high: dict[int, int] = {}
-        for offset in self.entry_labels:
-            group = (offset - self.table_base) // (4 * GROUP_WORDS)
-            at = labels[self.lab("G" if offset in self.charge else "E",
-                                 offset)]
-            if group not in low or at < low[group]:
-                low[group] = at
-            if at > high.get(group, 0):
-                high[group] = at
+        for function in self.functions:
+            for offset in range(function.start, function.end, 4):
+                group = (offset - self.table_base) // (4 * GROUP_WORDS)
+                at = asm.label_index(self._entry_label(offset))
+                if group not in low or at < low[group]:
+                    low[group] = at
+                if at > high.get(group, 0):
+                    high[group] = at
         return {group for group, first in low.items()
                 if high[group] - first > limit}
 
-    def emit_rows(self, groups) -> None:
-        """A row of GROUP_WORDS branches for each of `groups`: one to the
-        native code of each word that has any."""
+    def emit_trampolines(self, groups) -> None:
+        """A three-word adrp/add/br trampoline (T2 is free at a branch) for
+        each entry of the groups whose rows are emitted last. The trampolines
+        live in the code region before TAB, within the rows' branch reach,
+        so the row branches themselves stay single words in their fixed
+        slots even when a unit is larger than +-128 MiB."""
         asm = self.asm
-        have = self.entry_set
         before = len(asm._w)
-        self.stats.entry_rows += len(groups)
-        for group in groups:
-            asm.label(f"TR{group:x}")
+        for group in sorted(groups):
             for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
                 offset = self.table_base + 4 * word
-                if offset in have:
-                    asm.b(self.lab("G" if offset in self.charge else "E",
-                                   offset))
+                if not self.is_covered(offset):
+                    continue
+                asm.label(f"L{self.index}RT{group:x}_{word % GROUP_WORDS}")
+                asm.adrp_add(28, self._entry_label(offset))
+                asm.word(A.br(28))
+        self.tag("branch", before)
+
+    def emit_rows(self, groups) -> None:
+        """A row of GROUP_WORDS branches for each of `groups`: one to the
+        trampoline of each word that has an entry placed in the code region,
+        or zero for a word without one."""
+        asm = self.asm
+        self.stats.entry_rows += len(groups)
+        for group in sorted(groups):
+            asm.label(f"TR{group:x}")
+            before = len(asm._w)
+            for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
+                offset = self.table_base + 4 * word
+                if self.is_covered(offset):
+                    asm.b(f"L{self.index}RT{group:x}_{word % GROUP_WORDS}")
                 else:
                     asm.word(0)
-        self.tag("table", before)
+            self.tag("table", before)
 
     def fill_entries(self, unit: bytearray, table_at: int,
-                     entries: dict[int, int],
+                     entries: dict[int, int] | None,
                      rows: dict[int, int] | None = None) -> set[int]:
         """Write the records of the words in `entries` (a source offset to
         the unit offset of its native code) at `table_at`; `rows` gives the
         unit offset of each group's row. Returns the groups that have no row
         and whose entries lie too far apart for one: nothing is written for
-        them."""
+        them. With `entries` omitted, the words and their addresses are read
+        from the library's entry labels group by group: a WebView-sized
+        library cannot hold a dict of all of them."""
         rows = rows or {}
+        if entries is None:
+            missing = set()
+            for group in range(self.table_groups()):
+                record = table_at + GROUP_RECORD * group
+                first = group * GROUP_WORDS
+                last = min(first + GROUP_WORDS, self.table_words)
+                items = []
+                low = None
+                high = None
+                for word in range(first, last):
+                    offset = self.table_base + 4 * word
+                    if not self.is_covered(offset):
+                        continue
+                    address = self.asm.label_address(
+                        self._entry_label(offset))
+                    items.append((word, address))
+                    if low is None or address < low:
+                        low = address
+                    if high is None or address > high:
+                        high = address
+                if not items:
+                    continue
+                if group in rows:
+                    struct.pack_into("<i", unit, record + GROUP_WORDS,
+                                     rows[group] - 4 - record)
+                    for word, _ in items:
+                        unit[record + word % GROUP_WORDS] = \
+                            word % GROUP_WORDS + 1
+                    continue
+                if high - low > ENTRY_REACH:
+                    missing.add(group)
+                    continue
+                anchor = low - 4
+                struct.pack_into("<i", unit, record + GROUP_WORDS,
+                                 anchor - record)
+                for word, address in items:
+                    unit[record + word % GROUP_WORDS] = \
+                        (address - anchor) // 4
+            return missing
         groups: dict[int, list[tuple[int, int]]] = collections.defaultdict(
             list)
         for offset, address in entries.items():
@@ -1383,7 +1500,7 @@ class Library:
         self.fn_st = []
         last_falls_through = True
         for offset in range(function.start, function.end, 4):
-            word = self.words[offset]
+            word = self.word(offset)
             self.cur = offset
             # Falling into the next page of the function is an edge between
             # pages; branches into the page enter at the labels below.
@@ -1412,7 +1529,6 @@ class Library:
                 self._count_run(self.runs[offset])
             elif self.count_runs and offset in self.run_follower:
                 self._count_member()
-            self.entry_labels.append(offset)
             self.stats.instructions += 1
             last_falls_through = self._emit_instruction(offset, word)
         if last_falls_through:
@@ -3371,6 +3487,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="a library generated for the tests (tools/aot/"
                         "fixture.py), not part of the release; it has no "
                         "licence notice; repeatable")
+    parser.add_argument("--apk-library", action="append", default=[],
+                        metavar="APK!ENTRY",
+                        help="a library stored in an APK of the image (the "
+                        "WebView provider ships its Chromium library "
+                        "uncompressed in webview.apk); the unit is named "
+                        "for the path an extracted APK would use; repeatable")
     parser.add_argument("--i8mm-dispatched", action="append", default=[],
                         metavar="GUESTPATH",
                         help="add a test library to the dispatched I8MM paths")
@@ -3398,8 +3520,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, default=0,
                         help="worker processes (default: about half the CPUs)")
     arguments = parser.parse_args(argv)
-    if not arguments.library and not arguments.generated:
-        parser.error("at least one --library or --generated input is required")
+    if not arguments.library and not arguments.generated and \
+            not arguments.apk_library:
+        parser.error("at least one --library, --apk-library or --generated "
+                     "input is required")
     mounts: dict[str, pathlib.Path] = {}
     for item in arguments.mount:
         guest, _, directory = item.partition("=")
@@ -3418,6 +3542,39 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [(index, path, str(resolve_library(arguments.root, mounts, path)),
              count, runs, tags, path in arguments.i8mm_dispatched)
             for index, path in enumerate(arguments.library)]
+    # A library an APK stores uncompressed (the WebView provider) is read
+    # from its zip entry; the unit is named for the path an extracted APK
+    # would give it. The bytes are the library file the guest maps, so the
+    # page hashes bind to the same pages.
+    apk_temp = tempfile.TemporaryDirectory(prefix="aot-apk-")
+    seen = {path for _, path, *_ in jobs}
+    for spec in arguments.apk_library:
+        apk_guest, separator, entry = spec.partition("!")
+        parts = [part for part in entry.split("/") if part]
+        if not separator or not apk_guest.startswith("/") or not parts or \
+                any(part in (".", "..") for part in parts):
+            raise SystemExit(f"rewrite.py: --apk-library: unrecognised "
+                             f"specification: {spec}")
+        resolved = follow_in_image(arguments.root, mounts, apk_guest)
+        if resolved is None:
+            raise SystemExit(f"rewrite.py: --apk-library: {apk_guest} is "
+                             "not a regular file of the image")
+        apk_host = resolve_library(arguments.root, mounts, resolved)
+        guest = str(pathlib.PurePosixPath(resolved).parent.joinpath(*parts))
+        if guest in seen:
+            raise SystemExit(f"rewrite.py: {guest} is listed twice")
+        try:
+            with zipfile.ZipFile(apk_host) as archive:
+                data = archive.read("/".join(parts))
+        except (zipfile.BadZipFile, KeyError) as error:
+            raise SystemExit(f"rewrite.py: --apk-library: {spec}: "
+                             f"{error}")
+        host = pathlib.Path(apk_temp.name) / f"{len(jobs)}.so"
+        host.write_bytes(data)
+        jobs.append((len(jobs), guest, str(host), count, runs, tags,
+                     guest in arguments.i8mm_dispatched))
+        seen.add(guest)
+        arguments.library.append(guest)
     for item in arguments.generated:
         guest, _, host = item.partition("=")
         jobs.append((len(jobs), guest, host, count, runs, tags,

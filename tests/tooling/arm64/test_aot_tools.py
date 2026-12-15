@@ -215,6 +215,56 @@ class AssemblerFarBranchTests(unittest.TestCase):
         self.assertEqual(first & 15, 1)  # b.ne over the branch
         self.assertEqual(second >> 26, 0b000101)
 
+    def test_an_unconditional_branch_out_of_reach_is_a_veneer(self) -> None:
+        # A unit larger than +-128 MiB keeps its direct branches: the
+        # assembler replaces one with adrp/add/br through the scratch T2.
+        assembler = A.Assembler()
+        assembler.b("far")
+        assembler.data(bytes(4 * (1 << 25)))
+        assembler.label("far")
+        assembler.word(A.nop())
+        blob = assembler.resolve()
+        first, second, third = struct.unpack_from("<3I", blob, 0)
+        self.assertEqual(first & 0x9f00001f, 0x9000001c)  # adrp x28
+        self.assertEqual(second & 0xffc003ff, 0x9100039c)  # add x28, x28
+        self.assertEqual(third, 0xd61f0380)  # br x28
+        pages = ((first >> 5) & 0x7ffff) << 2 | ((first >> 29) & 3)
+        address = (pages << 12) + ((second >> 10) & 0xfff)
+        self.assertEqual(address, assembler.label_address("far"))
+
+    def test_a_conditional_branch_out_of_reach_is_a_veneer(self) -> None:
+        # The inverted condition skips the three-word veneer; the veneer
+        # carries the original branch to a target beyond +-128 MiB.
+        assembler = A.Assembler()
+        assembler.bcond(0, "far")  # b.eq
+        assembler.data(bytes(4 * ((1 << 25) + 4)))
+        assembler.label("far")
+        assembler.word(A.nop())
+        blob = assembler.resolve()
+        first, second, third, fourth = struct.unpack_from("<4I", blob, 0)
+        self.assertEqual(first, 0x54000081)  # b.ne over the veneer
+        self.assertEqual(second & 0x9f00001f, 0x9000001c)  # adrp x28
+        self.assertEqual(third & 0xffc003ff, 0x9100039c)  # add x28, x28
+        self.assertEqual(fourth, 0xd61f0380)  # br x28
+        pages = ((second >> 5) & 0x7ffff) << 2 | ((second >> 29) & 3)
+        address = (pages << 12) + ((third >> 10) & 0xfff)
+        self.assertEqual(address, assembler.label_address("far"))
+
+    def test_indexed_entry_labels_are_stored_in_the_entry_array(self) -> None:
+        assembler = A.Assembler()
+        assembler.reserve_entries(3)
+        assembler.label(2)
+        assembler.word(A.nop())
+        assembler.label("middle")
+        assembler.word(A.nop())
+        assembler.label(0)
+        assembler.word(A.nop())
+        blob = assembler.resolve()
+        self.assertEqual(len(blob), 12)
+        self.assertEqual(assembler.label_address(2), 0)
+        self.assertEqual(assembler.label_address("middle"), 4)
+        self.assertEqual(assembler.label_address(0), 8)
+
     def test_an_unconditional_branch_out_of_reach_is_refused(self) -> None:
         # +-128 MiB: a unit larger than that cannot be assembled, and says so.
         with self.assertRaises(A.AsmError) as raised:
@@ -1017,8 +1067,8 @@ class FixtureTests(unittest.TestCase):
         old = {at for f in self.elf.functions() for at in range(f.start, f.end, 4)}
         for start in (fixture.COVER_EXPORTED, fixture.COVER_CFI, fixture.COVER_DIRECT):
             self.assertNotIn(start, old)
-            self.assertIn(start, self.library.covered)
-            self.assertIn(start + 4, self.library.covered)
+            self.assertTrue(self.library.is_covered(start))
+            self.assertTrue(self.library.is_covered(start + 4))
 
     def test_unsized_text_exclusions_are_reported(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
@@ -1041,13 +1091,13 @@ class FixtureTests(unittest.TestCase):
             (fixture.COVER_UNKNOWN, "unclassified-instruction"),
             (fixture.COVER_UNDEFINED, "unclassified-instruction"),
         ):
-            self.assertNotIn(at, self.library.covered)
+            self.assertFalse(self.library.is_covered(at))
             self.assertEqual(
                 [row["reason"] for row in coverage["omitted"] if row["start"] <= at < row["end"]],
                 [reason],
             )
-        self.assertNotIn(fixture.COVER_UNDEFINED + 4, self.library.covered)
-        self.assertNotIn(fixture.COVER_INDIRECT, self.library.covered)
+        self.assertFalse(self.library.is_covered(fixture.COVER_UNDEFINED + 4))
+        self.assertFalse(self.library.is_covered(fixture.COVER_INDIRECT))
         self.assertGreater(coverage["omitted_totals"]["no-proven-entry"]["count"], 0)
         self.assertTrue(
             all(
@@ -1058,7 +1108,11 @@ class FixtureTests(unittest.TestCase):
         )
         baseline = sum(f.end - f.start for f in self.elf.functions())
         self.assertEqual(coverage["baseline_bytes"], baseline)
-        self.assertEqual(coverage["added_bytes"], 4 * len(self.library.covered) - baseline)
+        covered_words = sum(
+            self.library.is_covered(at)
+            for at in range(self.library.table_base, self.library.table_end, 4)
+        )
+        self.assertEqual(coverage["added_bytes"], 4 * covered_words - baseline)
 
     def rewrite_words(self, offset: int, *words: int):
         image = bytearray(self.elf.data)
@@ -1069,9 +1123,9 @@ class FixtureTests(unittest.TestCase):
 
     def test_uncovered_cfi_stub_requires_the_verified_pattern(self) -> None:
         self.assertFalse(any(f.start <= fixture.COVER_STUB < f.end for f in self.elf.functions()))
-        self.assertIn(fixture.COVER_CFI, self.library.covered)
+        self.assertTrue(self.library.is_covered(fixture.COVER_CFI))
         changed = self.rewrite_words(fixture.COVER_STUB, NOP)
-        self.assertNotIn(fixture.COVER_CFI, changed.covered)
+        self.assertFalse(changed.is_covered(fixture.COVER_CFI))
 
     def test_literal_branch_has_no_entry_and_does_not_seed_its_target(self) -> None:
         unit = self.library.build(
@@ -1085,8 +1139,8 @@ class FixtureTests(unittest.TestCase):
             )
 
     def test_sized_function_does_not_extend_by_fallthrough(self) -> None:
-        self.assertIn(fixture.COVER_END, self.library.covered)
-        self.assertNotIn(fixture.COVER_END + 4, self.library.covered)
+        self.assertTrue(self.library.is_covered(fixture.COVER_END))
+        self.assertFalse(self.library.is_covered(fixture.COVER_END + 4))
 
     def test_late_literal_conflict_discards_inferred_entries(self) -> None:
         elf = elf64.Elf(fixture.build(coverage_conflict=True))
@@ -1111,21 +1165,21 @@ class FixtureTests(unittest.TestCase):
         ):
             with self.subTest(word=hex(word)):
                 changed = self.rewrite_words(at, word, fixture.RET, fixture.RET)
-                self.assertEqual(at + 4 in changed.covered, fall)
-                self.assertEqual(target in changed.covered, taken)
+                self.assertEqual(changed.is_covered(at + 4), fall)
+                self.assertEqual(changed.is_covered(target), taken)
 
     def test_reserved_words_never_seed_the_following_word(self) -> None:
         at = fixture.COVER_LITERAL_ENTRY
         for word in (0x9B400000, 0x0C400C00):
             with self.subTest(word=hex(word)):
                 changed = self.rewrite_words(at, word, fixture.RET)
-                self.assertNotIn(at, changed.covered)
-                self.assertNotIn(at + 4, changed.covered)
+                self.assertFalse(changed.is_covered(at))
+                self.assertFalse(changed.is_covered(at + 4))
 
     def test_symbols_require_text_membership_and_objects_win_over_aliases(self) -> None:
-        self.assertNotIn(fixture.COVER_FOREIGN, self.library.covered)
-        self.assertNotIn(fixture.COVER_OBJECT, self.library.covered)
-        self.assertNotIn(fixture.COVER_TABLE + 4, self.library.covered)
+        self.assertFalse(self.library.is_covered(fixture.COVER_FOREIGN))
+        self.assertFalse(self.library.is_covered(fixture.COVER_OBJECT))
+        self.assertFalse(self.library.is_covered(fixture.COVER_TABLE + 4))
 
     def test_symbols_that_name_no_range_or_one_already_given_add_nothing(self) -> None:
         functions = [(f.start, f.end) for f in self.elf.functions()]
@@ -1405,14 +1459,23 @@ class EntryTableTests(unittest.TestCase):
     @staticmethod
     def follow(data: bytes, address: int, rows_from: int) -> int:
         """The native code an entry reaches: itself, or, in the rows after
-        the table, the target of the branch it names."""
+        the table, the slot's branch through its trampoline (adrp/add/br)
+        to the native code."""
         if address < rows_from:
             return address
         (value,) = struct.unpack_from("<I", data, address)
         assert value >> 26 == 0b000101
         delta = value & 0x3FFFFFF
         delta -= (1 << 26) if delta >> 25 else 0
-        return address + 4 * delta
+        target = address + 4 * delta
+        (first,) = struct.unpack_from("<I", data, target)
+        if (first & 0x9F00001F) == 0x9000001C:  # adrp x28
+            (second,) = struct.unpack_from("<I", data, target + 4)
+            pages = ((first >> 5) & 0x7FFFF) << 2 | ((first >> 29) & 3)
+            pages -= (1 << 21) if pages >> 20 else 0
+            low = (second >> 10) & 0xFFF
+            return ((target >> 12) + pages) * 4096 + low
+        return target
 
     def long_function_before_a_short_one(self):
         """A function whose stubs (two words for each load) end between the

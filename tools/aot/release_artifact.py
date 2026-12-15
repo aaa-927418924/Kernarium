@@ -46,7 +46,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath
 
 import elf64
 import rewrite
@@ -165,17 +166,54 @@ def load_json(path: Path) -> dict:
     return _read_json(path)[0]
 
 
+def apk_library_spec(spec: str) -> tuple[str, str, str]:
+    """The APK path, entry and the library guest path an `apk-library` line
+    names. The entry is a relative zip member; the guest path is where the
+    APK's directory would hold the library if its native libraries were
+    extracted."""
+    apk, separator, entry = spec.partition("!")
+    parts = [part for part in entry.split("/") if part]
+    if not separator or not apk.startswith("/") or not parts or \
+            any(part in (".", "..") for part in parts):
+        fail(f"tools/aot/libraries.txt: unrecognised apk-library line: "
+             f"{spec}")
+    guest = str(PurePosixPath(apk).parent.joinpath(*parts))
+    return apk, "/".join(parts), guest
+
+
+def apk_libraries(repo: Path) -> list[tuple[str, str]]:
+    """The `apk-library` specifications and the guest path of each unit."""
+    out: list[tuple[str, str]] = []
+    for line in (repo / "tools/aot/libraries.txt").read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        kind, _, spec = line.partition(" ")
+        if kind == "apk-library":
+            _, _, guest = apk_library_spec(spec)
+            out.append((spec, guest))
+    return out
+
+
 def library_list(repo: Path) -> tuple[list[str], list[str]]:
-    """The libraries and the boot-code patterns of tools/aot/libraries.txt."""
+    """The libraries and the boot-code patterns of tools/aot/libraries.txt.
+    An `apk-library` line contributes the guest path of the unit its entry
+    becomes, the path an extracted APK's native library would have."""
     libraries: list[str] = []
     boot: list[str] = []
     for line in (repo / "tools/aot/libraries.txt").read_text().splitlines():
         if not line or line.startswith("#"):
             continue
         kind, _, path = line.partition(" ")
-        if kind not in ("library", "boot") or not path.startswith("/") or " " in path:
+        if kind not in ("library", "boot", "apk-library") or \
+                not path.startswith("/") or " " in path:
             fail(f"tools/aot/libraries.txt: unrecognised line: {line}")
-        (libraries if kind == "library" else boot).append(path)
+        if kind == "boot":
+            boot.append(path)
+        elif kind == "apk-library":
+            _, _, guest = apk_library_spec(path)
+            libraries.append(guest)
+        else:
+            libraries.append(path)
     return libraries, boot
 
 
@@ -690,6 +728,40 @@ def _check_native_table(blob, start: int, table_at: int, words: int, broken, nat
         broken(f"recorded I8MM position {min(positions):#x} has no native I8MM word")
 
 
+def _source_lookup(repo: Path, root: Path, mounts: dict[str, Path],
+                   scratch: Path) -> callable:
+    """A lookup of a library's source ELF for layout checks: a regular file
+    of the unpacked image, or the ELF entry of an `apk-library` APK."""
+    apk = {}
+    for spec, guest in apk_libraries(repo):
+        apk_guest, entry, _ = apk_library_spec(spec)
+        apk[guest] = (apk_guest, entry)
+    extracted: dict[str, Path] = {}
+
+    def source(name: str) -> Path:
+        spec = apk.get(name)
+        if spec is None:
+            return _source_file(root, mounts, name)
+        if name not in extracted:
+            apk_guest, entry = spec
+            resolved = rewrite.follow_in_image(root, mounts, apk_guest)
+            if resolved is None:
+                fail(f"{apk_guest!r} is not a regular file of the image")
+            host = rewrite.resolve_library(root, mounts, resolved)
+            try:
+                with zipfile.ZipFile(host) as archive:
+                    data = archive.read(entry)
+            except (OSError, zipfile.BadZipFile, KeyError) as error:
+                fail(f"{apk_guest}!{entry}: {error}")
+            scratch.mkdir(parents=True, exist_ok=True)
+            path = scratch / f"apk-{len(extracted)}.so"
+            path.write_bytes(data)
+            extracted[name] = path
+        return extracted[name]
+
+    return source
+
+
 def _check_blob_file(path: Path, manifest: dict, source=None) -> None:
     with open(path, "rb") as handle:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as blob:
@@ -875,13 +947,16 @@ def _verify(
                 fail(f"the artifact differs from accepted descriptor {key}")
     if sources is not None:
         root, mounts = sources
-        _check_blob_file(blob_path, manifest, lambda name: _source_file(root, mounts, name))
+        with tempfile.TemporaryDirectory(prefix=".aot-apk-source-") as scratch:
+            source = _source_lookup(repo, root, mounts, Path(scratch))
+            _check_blob_file(blob_path, manifest, source)
     elif fsck_erofs is not None and not legacy:
         with tempfile.TemporaryDirectory(prefix=".aot-source-", dir=artifact.parent) as scratch:
             root, mounts = _extract_sources(
                 release, fsck_erofs, Path(scratch), repo, libraries["library"]
             )
-            _check_blob_file(blob_path, manifest, lambda name: _source_file(root, mounts, name))
+            source = _source_lookup(repo, root, mounts, Path(scratch) / "apk-sources")
+            _check_blob_file(blob_path, manifest, source)
     else:
         _check_blob_file(blob_path, manifest)
     return description, description_sha, manifest
@@ -1034,8 +1109,14 @@ def _rewrite_release(root, mounts, output, repo, identity, libraries, boot, jobs
         "--out",
         str(output),
     ]
-    for path in (*libraries, *boot):
+    apk = [(spec, guest) for spec, guest in apk_libraries(repo)
+           if guest in libraries]
+    apk_paths = {guest for _, guest in apk}
+    for path in (*[path for path in libraries if path not in apk_paths],
+                 *boot):
         command += ["--library", path]
+    for spec, _ in apk:
+        command += ["--apk-library", spec]
     if jobs:
         command += ["--jobs", str(jobs)]
     _run(command)

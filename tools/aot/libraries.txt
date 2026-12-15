@@ -40,6 +40,12 @@ library /system/lib64/libminikin.so
 library /system/lib64/libandroid_runtime.so
 library /system/lib64/libsqlite.so
 library /system/lib64/libft2.so
+# WebView's Chromium code is stored uncompressed in its APK and mapped from
+# it directly, so the rewriter reads the ELF out of the APK entry (a
+# `apk-library` line names APK!ENTRY; the unit's path is APK's directory plus
+# the entry, the location an extracted APK would use).
+apk-library /product/app/webview/webview.apk!/lib/arm64-v8a/libwebviewchromium.so
+
 # One path per distinct file: a unit binds by the content of its pages, so
 # it serves every identical copy another APEX ships too.
 library /apex/com.android.media.swcodec/lib64/libcodec2_soft_av1dec_gav1.so

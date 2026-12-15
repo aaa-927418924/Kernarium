@@ -857,6 +857,45 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(R.blob_version(R.repository_root()), 5)
 
 
+class ApkLibraryTests(unittest.TestCase):
+    """An `apk-library` line names an uncompressed ELF entry inside an APK
+    of the image; the unit takes the guest path an extracted library would
+    have and the APK itself is named for extraction."""
+
+    def test_spec_names_apk_entry_and_guest_path(self) -> None:
+        apk, entry, guest = R.apk_library_spec(
+            "/product/app/webview/webview.apk!/lib/arm64-v8a/libwebviewchromium.so"
+        )
+        self.assertEqual(apk, "/product/app/webview/webview.apk")
+        self.assertEqual(entry, "lib/arm64-v8a/libwebviewchromium.so")
+        self.assertEqual(
+            guest, "/product/app/webview/lib/arm64-v8a/libwebviewchromium.so"
+        )
+
+    def test_spec_refuses_malformed_lines(self) -> None:
+        for spec in (
+            "/product/app/webview/webview.apk",
+            "product/app/webview/webview.apk!/lib.so",
+            "/product/app/webview/webview.apk!/",
+            "/product/app/webview/webview.apk!/../lib.so",
+        ):
+            with self.subTest(spec=spec), self.assertRaises(R.ArtifactError):
+                R.apk_library_spec(spec)
+
+    def test_the_repository_library_list_includes_the_webview_apk_unit(self) -> None:
+        libraries, boot = R.library_list(R.repository_root())
+        guest = "/product/app/webview/lib/arm64-v8a/libwebviewchromium.so"
+        self.assertIn(guest, libraries)
+        self.assertEqual(
+            R.apk_libraries(R.repository_root()),
+            [(
+                "/product/app/webview/webview.apk!/lib/arm64-v8a/libwebviewchromium.so",
+                guest,
+            )],
+        )
+        self.assertIn("/system/framework/arm64/boot*.oat", boot)
+
+
 class QualificationTests(unittest.TestCase):
     def test_describe_requires_the_release_generated_blob(self):
         with tempfile.TemporaryDirectory() as scratch:

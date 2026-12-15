@@ -348,11 +348,33 @@ class Assembler:
         self._sp: dict[int, tuple] = {}
         self._labels: dict[str, int] = {}
         self._pending: list[str] = []
+        # Positions where a conditional branch was relaxed by one word, and
+        # where an unconditional branch became a three-word veneer.
         self._ex: list[int] = []
+        self._exb: list[int] = []
+        # Positions where a conditional branch became an inverted branch
+        # over a three-word veneer (four words in all).
+        self._exv: list[int] = []
+        # The position of each indexed entry label, by its word index. A
+        # library the size of WebView's Chromium has tens of millions of
+        # entry labels; a dict of their names would cost gigabytes, so the
+        # rewriter gives them integer ids and this array holds their words.
+        self._entry: array("I") | None = None
         self._resolved = False
 
+    def reserve_entries(self, count: int) -> None:
+        """Make room for `count` indexed entry labels (word indices)."""
+        self._entry = array("I", [0]) * count
+
     # emission
-    def label(self, name: str) -> None:
+    def label(self, name) -> None:
+        if isinstance(name, int):
+            if self._entry is None:
+                raise AsmError("an indexed label needs reserve_entries")
+            if name in self._pending:
+                raise AsmError(f"duplicate label {name}")
+            self._pending.append(name)
+            return
         if name in self._labels or name in self._pending:
             raise AsmError(f"duplicate label {name}")
         self._pending.append(name)
@@ -361,7 +383,10 @@ class Assembler:
         position = len(self._w)
         if self._pending:
             for name in self._pending:
-                self._labels[name] = position
+                if isinstance(name, int):
+                    self._entry[name] = position
+                else:
+                    self._labels[name] = position
             self._pending.clear()
         return position
 
@@ -406,9 +431,15 @@ class Assembler:
 
     # layout
     def _address(self, index: int) -> int:
-        return 4 * (index + bisect.bisect_left(self._ex, index))
+        return 4 * (index + bisect.bisect_left(self._ex, index) +
+                    2 * bisect.bisect_left(self._exb, index) +
+                    3 * bisect.bisect_left(self._exv, index))
 
-    def _label_index(self, name: str) -> int:
+    def _label_index(self, name) -> int:
+        if isinstance(name, int):
+            if self._entry is None:
+                raise AsmError(f"undefined indexed label {name}")
+            return self._entry[name]
         try:
             return self._labels[name]
         except KeyError:
@@ -420,28 +451,83 @@ class Assembler:
         sp = self._sp
         labels = self._labels
         expanded: set[int] = set()
+        expanded_b: set[int] = set()
+        expanded_v: set[int] = set()
         while True:
             self._ex = sorted(expanded)
-            ex = self._ex
+            self._exb = sorted(expanded_b)
+            self._exv = sorted(expanded_v)
             added = False
             for position, item in sp.items():
                 kind = item[0]
-                if kind == _B or kind == _ADRP or position in expanded:
+                if kind == _ADRP or position in expanded_b or \
+                        position in expanded_v:
                     continue
-                target = item[3] if kind == _TBZ else item[2]
+                if kind == _B:
+                    target = item[1]
+                elif kind == _TBZ:
+                    target = item[3]
+                else:
+                    target = item[2]
                 index = self._label_index(target)
-                delta = (index + bisect.bisect_left(ex, index) -
-                         position - bisect.bisect_left(ex, position)) * 4
+                delta = self._address(index) - self._address(position)
+                if kind == _B:
+                    # A branch whose target is beyond the +-128 MiB reach
+                    # becomes adrp/add/br, three words in place of one. It
+                    # is re-read every round: other expansions can push a
+                    # target that was in reach out of it.
+                    if not -(1 << 27) <= delta < (1 << 27):
+                        expanded_b.add(position)
+                        added = True
+                    continue
+                if position in expanded:
+                    # The long form's unconditional branch is at the next
+                    # word. Other expansions can since have pushed it out
+                    # of its own reach; then the site becomes a veneer.
+                    if not -(1 << 27) <= delta - 4 < (1 << 27):
+                        expanded.discard(position)
+                        if kind == _BC and item[1] >= 14:
+                            expanded_b.add(position)
+                        else:
+                            expanded_v.add(position)
+                        added = True
+                    continue
                 reach = 1 << (15 if kind == _TBZ else 20)
                 if not -reach <= delta < reach:
-                    expanded.add(position)
+                    # The long form's unconditional branch is at the next
+                    # word; a target beyond its own reach needs a veneer
+                    # (AL/NV need no condition, so three words, not four).
+                    if not -(1 << 27) <= delta - 4 < (1 << 27):
+                        if kind == _BC and item[1] >= 14:
+                            expanded_b.add(position)
+                        else:
+                            expanded_v.add(position)
+                    else:
+                        expanded.add(position)
                     added = True
             if not added:
                 break
-        self._ex = ex = sorted(expanded)
+        self._ex = sorted(expanded)
+        self._exb = sorted(expanded_b)
+        self._exv = sorted(expanded_v)
         out = array("I")
         words = self._w
         last = 0
+
+        def emit_veneer(target, at: int) -> None:
+            address = self._address(self._label_index(target))
+            pages = (address >> 12) - (at >> 12)
+            if not -(1 << 20) <= pages < (1 << 20):
+                raise AsmError(
+                    "a branch veneer's target is beyond the +-4 GiB "
+                    "reach of adrp")
+            # T2 (host x28) is the unit's scratch register; every branch
+            # site leaves it free (the exits keep their guest offset in
+            # T0 and a refill its slot in T1).
+            out.append(adrp_word(28, pages))
+            out.append(add_imm(28, 28, address & 0xfff))
+            out.append(br(28))
+
         for position in sorted(sp):
             if position > last:
                 out.extend(words[last:position])
@@ -449,8 +535,11 @@ class Assembler:
             kind = item[0]
             here = 4 * len(out)
             if kind == _B:
-                delta = self._address(self._label_index(item[1])) - here
-                out.append(b_word(delta // 4))
+                if position in expanded_b:
+                    emit_veneer(item[1], here)
+                else:
+                    delta = self._address(self._label_index(item[1])) - here
+                    out.append(b_word(delta // 4))
                 last = position + 1
             elif kind == _ADRP:
                 rd, target = item[1], item[2]
@@ -463,7 +552,14 @@ class Assembler:
                 if kind == _BC:
                     cond, target = item[1], item[2]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(bcond_word(cond ^ 1, 4))
+                        emit_veneer(target, here + 4)
+                    elif position in expanded_b:
+                        # AL and NV have no inverse; the veneer is the
+                        # whole form.
+                        emit_veneer(target, here)
+                    elif not long:
                         out.append(bcond_word(cond, delta // 4))
                     elif cond >= 14:
                         # AL and NV (which AArch64 also takes as always)
@@ -477,7 +573,10 @@ class Assembler:
                 elif kind == _CBZ:
                     rt, target, sf, nz = item[1:]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(cbz_word(rt, 4, sf=sf, nz=not nz))
+                        emit_veneer(target, here + 4)
+                    elif not long:
                         out.append(cbz_word(rt, delta // 4, sf=sf, nz=nz))
                     else:
                         out.append(cbz_word(rt, 2, sf=sf, nz=not nz))
@@ -485,7 +584,10 @@ class Assembler:
                 else:
                     rt, bit, target, nz = item[1:]
                     delta = self._address(self._label_index(target)) - here
-                    if not long:
+                    if position in expanded_v:
+                        out.append(tbz_word(rt, bit, 4, nz=not nz))
+                        emit_veneer(target, here + 4)
+                    elif not long:
                         out.append(tbz_word(rt, bit, delta // 4, nz=nz))
                     else:
                         out.append(tbz_word(rt, bit, 2, nz=not nz))
@@ -495,7 +597,11 @@ class Assembler:
         self._resolved = True
         return out.tobytes()
 
-    def label_address(self, name: str) -> int:
+    def label_index(self, name) -> int:
+        """The label's word index before relaxation expanded anything."""
+        return self._label_index(name)
+
+    def label_address(self, name) -> int:
         return self._address(self._label_index(name))
 
     def end_address(self) -> int:
