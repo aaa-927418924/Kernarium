@@ -1286,6 +1286,8 @@ class Library:
         saved_rows = self.stats.entry_rows
         saved_words = dict(self.stats.words)
         rows = self.estimate_rows()
+        hashes = page_hashes(source)
+        trampoline_groups: set[int] = set()
         first = True
         while True:
             if not first:
@@ -1299,21 +1301,32 @@ class Library:
                 self.stats.words = dict(saved_words)
                 asm._resolved = False
             first = False
-            # A row branch targets a three-word trampoline emitted in the
-            # code region before TAB: the branch stays in its fixed row
-            # slot even for far targets, and the row check sees a branch
-            # into the unit's code.
-            self.emit_trampolines(rows)
+            trampoline_groups |= self.choose_trampolines(
+                rows, len(hashes) // 4)
+            # Only a row whose target is out of a direct branch's reach
+            # uses the three-word adrp/add/br trampolines emitted before
+            # TAB; every other row is the upstream direct branch, so
+            # small units match the official rewrite byte for byte.
+            self.emit_trampolines(trampoline_groups)
             before = len(asm._w)
             asm.label("TAB")
             asm.data(bytes(self.table_bytes()))
             self.tag("table", before)
             asm.label("SRC")
             before = len(asm._w)
-            asm.data(page_hashes(source))
+            asm.data(hashes)
             self.tag("src", before)
-            self.emit_rows(rows)
+            row_branches = self.emit_rows(rows, trampoline_groups)
             unit = bytearray(asm.resolve())
+            # A direct row branch the assembler had to turn into a veneer
+            # would shift its row's later slots: give that group trampolines
+            # instead and rebuild the suffix.
+            expanded = set(asm._exb)
+            grew = {group for position, group in row_branches.items()
+                    if position in expanded}
+            if grew:
+                trampoline_groups |= grew
+                continue
             table_at = asm.label_address("TAB")
             rows_at = {group: asm.label_address(f"TR{group:x}")
                        for group in rows}
@@ -1378,6 +1391,36 @@ class Library:
         return {group for group, first in low.items()
                 if high[group] - first > limit}
 
+    def choose_trampolines(self, groups, hash_words: int) -> set[int]:
+        """The groups whose row slots may lie beyond a direct branch's
+        +-128 MiB reach. The row slot estimate is an upper bound assuming
+        every entry of every row gets a trampoline, so a group selected here
+        cannot later be found to need one; the assembler's own expansion
+        check in build() catches any marginal case caused by relaxation."""
+        asm = self.asm
+        words = len(asm._w)
+        entries = sum(
+            self.is_covered(self.table_base + 4 * word)
+            for group in groups
+            for word in range(group * GROUP_WORDS,
+                              (group + 1) * GROUP_WORDS))
+        row_end = (words + 3 * entries + self.table_bytes() // 4 +
+                   hash_words + 4 * GROUP_WORDS * len(groups))
+        # The branch's forward reach in words, with room for the one-word
+        # expansion of conditional branches elsewhere in the unit.
+        reach = (1 << 27) // 4 - (1 << 20)
+        needed: set[int] = set()
+        for group in groups:
+            for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
+                offset = self.table_base + 4 * word
+                if not self.is_covered(offset):
+                    continue
+                target = asm.label_index(self._entry_label(offset))
+                if row_end - target >= reach:
+                    needed.add(group)
+                    break
+        return needed
+
     def emit_trampolines(self, groups) -> None:
         """A three-word adrp/add/br trampoline (T2 is free at a branch) for
         each entry of the groups whose rows are emitted last. The trampolines
@@ -1396,22 +1439,30 @@ class Library:
                 asm.word(A.br(28))
         self.tag("branch", before)
 
-    def emit_rows(self, groups) -> None:
+    def emit_rows(self, groups, trampoline_groups=()) -> dict[int, int]:
         """A row of GROUP_WORDS branches for each of `groups`: one to the
-        trampoline of each word that has an entry placed in the code region,
-        or zero for a word without one."""
+        native code of each word that has an entry placed in the code region
+        (directly, or through its trampoline for a group that needs one), or
+        zero for a word without one. Returns the word position of each direct
+        branch, mapped to its group."""
         asm = self.asm
         self.stats.entry_rows += len(groups)
+        direct: dict[int, int] = {}
         for group in sorted(groups):
             asm.label(f"TR{group:x}")
             before = len(asm._w)
             for word in range(group * GROUP_WORDS, (group + 1) * GROUP_WORDS):
                 offset = self.table_base + 4 * word
-                if self.is_covered(offset):
+                if not self.is_covered(offset):
+                    asm.word(0)
+                elif group in trampoline_groups:
                     asm.b(f"L{self.index}RT{group:x}_{word % GROUP_WORDS}")
                 else:
-                    asm.word(0)
+                    position = asm._here()
+                    asm.b(self._entry_label(offset))
+                    direct[position] = group
             self.tag("table", before)
+        return direct
 
     def fill_entries(self, unit: bytearray, table_at: int,
                      entries: dict[int, int] | None,
