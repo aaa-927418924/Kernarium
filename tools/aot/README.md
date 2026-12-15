@@ -42,14 +42,15 @@ blob and the framework are generated and never committed.
   come from; `licences.py` records, per library, the notice the image itself
   states (generated beside the framework, not tracked). An `apk-library` line
   names a library an APK stores uncompressed, as `APK!ENTRY` (the WebView
-  provider's `libwebviewchromium.so`, Chrome's `libchrome.so`): the rewriter
-  reads the ELF from the zip entry and names the unit for the path an
-  extracted APK would use. The image's NOTICE lists the package's native
-  components but not the zip member, so the WebView unit takes the notice of
-  the loader the system partition lists, and Chrome's takes the same Chromium
-  notice. Chrome is installed in the guest's userdata rather than shipped in
-  the release image, so its APK is staged at `/data/app/com.android.chrome/`
-  in the build's unpacked tree.
+  provider's `libwebviewchromium.so`, Chrome's Trichrome
+  `libmonochrome_64.so`): the rewriter reads the ELF from the zip entry and
+  names the unit for the path an extracted APK would use. The image's NOTICE
+  lists the package's native components but not the zip member, so the
+  WebView unit takes the notice of the loader the system partition lists, and
+  Chrome's takes the same Chromium notice. Chrome is installed in the guest's
+  userdata rather than shipped in the release image, so its Trichrome Library
+  APK is staged at `/data/app/com.google.android.trichromelibrary/` in the
+  build's unpacked tree.
 - `fixture.py` writes the small libraries of the differential test (a
   diagnostics build only): page-edge branches, loops that update one cell,
   and one function per instruction form; and a file shaped like an OAT file
