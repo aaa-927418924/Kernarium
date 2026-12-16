@@ -114,6 +114,14 @@ ENTRY_REACH = 4 * 254
 # reach (Library.estimate_rows); the final layout decides, and adds a row
 # for a group the estimate missed.
 ENTRY_SLACK = 8
+# A unit whose source text is larger than this may grow beyond a direct
+# branch's +-128 MiB reach. In such a unit a refill stub's branch to REFILL
+# becomes a three-word veneer through T2, so the access code the refill
+# thunk needs travels in the high half of T1 (whose low 32 bits are the
+# entry-table slot) and REFILL reads it into T2 on arrival. The largest
+# official shared unit (libart) has about 2.2 million source words; the
+# WebView unit has about 40 million and the Launcher3 odex about 6.7 million.
+HUGE_UNIT_WORDS = 2_500_000
 # The versions the current and legacy blob magics identify:
 # 2 adds the count of libraries the rewriter left to the engine, 3 the
 # digests of the release's manifest and system partition beside its ID, which
@@ -774,8 +782,15 @@ class Library:
         self.step_list: list[tuple[int, str]] = []
         # Inlined instructions by "class:mnemonic": where each kind occurs,
         # so the differential test can start cases at a sample of each.
-        self.sites: dict[str, list[int]] = {}
+        self.sites: dict[str, array] = {}
         self._site_key = ""
+        # Compact label codes for labels created per instruction or per
+        # function. The assembler stores a target in an array of 32-bit
+        # codes; strings and dict keys for millions of stub labels would cost
+        # gigabytes on a WebView-sized unit.
+        self.charge_label_codes: dict[int, int] = {}
+        self.i8mm_label_codes: dict[int, int] = {}
+        self.fn_label_codes: dict[int, int] = {}
         # Per function, cleared as each is emitted: the cold stubs it needs.
         self.fn_start = 0
         self.fn_mm: list[tuple[int, str, int, bool]] = []
@@ -1177,13 +1192,35 @@ class Library:
             census[start:end] = census[start:end].replace(
                 b"\0", bytes((CENSUS_CODE[kind],)))
 
+    def _compact_label(self, kind: int, value: int) -> int:
+        if kind == 0:
+            codes = self.charge_label_codes
+        elif kind == 1:
+            codes = self.i8mm_label_codes
+        else:
+            codes = self.fn_label_codes
+        key = (value << 3) | kind
+        code = codes.get(key)
+        if code is None:
+            code = self.asm.new_named_label()
+            codes[key] = code
+        return code
+
     def lab(self, kind: str, value: int):
         # E is an entry label for every instruction: the assembler stores
         # its position in an array by the word's index, not in a dict of
-        # tens of millions of names. G (a charge point) is rare enough to
-        # keep a name.
+        # tens of millions of names. The other per-instruction kinds are
+        # compact named labels: G (charge points) and I8MM globally, and
+        # MM/ST/XU/MA within the function whose stubs define them.
         if kind == "E":
             return (value - self.table_base) // 4
+        if kind == "G":
+            return self._compact_label(0, value)
+        if kind == "I8MM":
+            return self._compact_label(1, value)
+        if kind in ("MM", "ST", "XU", "MA"):
+            return self._compact_label(
+                {"MM": 2, "ST": 3, "XU": 4, "MA": 5}[kind], value)
         return f"L{self.index}{kind}{value:x}"
 
     def mops_label(self, key: tuple[str, int, int, int]) -> str:
@@ -1203,8 +1240,8 @@ class Library:
         # The branch charges the budget where the target is a charge point.
         return self.lab("G" if target in self.charge else "E", target)
 
-    def pg_label(self, target: int) -> str:
-        return f"L{self.index}PG{self.fn_start:x}_{target:x}"
+    def pg_label(self, target: int) -> int:
+        return self._compact_label(6, target)
 
     def page_test(self, target: int) -> None:
         """Leave by the branch exit of `target` unless its text page is
@@ -1256,6 +1293,9 @@ class Library:
         """
         asm = self.asm = A.Assembler()
         asm.reserve_entries(self.table_words)
+        self.charge_label_codes.clear()
+        self.i8mm_label_codes.clear()
+        self.fn_label_codes.clear()
         self.i8mm_native.clear()
         self.i8mm_stepped.clear()
         self.xb_emitted = {}
@@ -1345,7 +1385,7 @@ class Library:
             raise RuntimeError(
                 f"{self.name}: {self.stats.census['other']} bytes of the "
                 "unit have no census kind")
-        return {"unit": bytes(unit), "table_at": table_at,
+        return {"unit": unit, "table_at": table_at,
                 "table_region": self.table_bytes() +
                 4 * GROUP_WORDS * len(rows),
                 "hashes_at": asm.label_address("SRC")}
@@ -1543,6 +1583,7 @@ class Library:
     def _emit_function(self, function: elf64.Function) -> None:
         asm = self.asm
         self.fn_start = function.start
+        self.fn_label_codes = {}
         self.fn_mm = []
         self.fn_xu = set()
         self.fn_xb = set()
@@ -1689,7 +1730,7 @@ class Library:
                  CENSUS_OUTER.get(label, "spill"), before)
         self.stats.words[label] += len(self.asm._w) - before
         if self.stats.steps == steps:
-            self.sites.setdefault(self._site_key, []).append(offset)
+            self.sites.setdefault(self._site_key, array("I")).append(offset)
         return result
 
     def _classify(self, offset: int, word: int) -> bool:
@@ -2826,6 +2867,13 @@ def emit_exits(asm: A.Assembler, library: "Library") -> None:
     # 2 when the access crosses a page (REFILL_CROSS) and 0 when the engine
     # must run the instruction.
     asm.label("REFILL")
+    if library.table_words > HUGE_UNIT_WORDS:
+        # A refill stub's branch here can be beyond b's reach and become a
+        # veneer through T2; the stub leaves the access code in T1's high
+        # half and the veneer preserves T1, so read it back now that T2 is
+        # free.
+        asm.word(A.ubfx(T2, T1, 48, 16))
+        asm.word(A.ubfx(T1, T1, 0, 32))
     save()
     asm.word(A.ldr_x(9, 31, rf + SLOT_XTAB))
     asm.word(A.ldr_x(9, 9, XTAB_REFILL))
@@ -2985,7 +3033,13 @@ def emit_refill_stubs(asm: A.Assembler, library: "Library") -> None:
                 asm.label(f"REFILL_{kind}_{total}F")
                 asm.word(A.add_imm(T0, T0, total - 1))
             asm.label(f"REFILL_{kind}_{total}")
-            asm.word(A.movz(T2, access | (total << 8)))
+            if library.table_words > HUGE_UNIT_WORDS:
+                # Carry the access code through the possibly far branch to
+                # REFILL in T1's high half (T2 would be overwritten by the
+                # branch's veneer); REFILL moves it to T2.
+                asm.word(A.movk(T1, access | (total << 8), 3))
+            else:
+                asm.word(A.movz(T2, access | (total << 8)))
             asm.b("REFILL")
             # A site names its slot in 16 bits; the thunk of a later 64 KiB
             # of the table supplies the rest.
@@ -3318,16 +3372,18 @@ def build_unit(job: tuple) -> dict:
     library = Library(index, name, elf, decoder, layout, count_retired,
                       count_runs, count_tags, i8mm_dispatched)
     segment = library.segment
+    span = library.table_end - library.table_base
+    source = bytearray(span)
     digests = []
-    pages = []
-    for page_vaddr in range(library.table_base, library.table_end, PAGE):
+    for page_index, page_vaddr in enumerate(
+            range(library.table_base, library.table_end, PAGE)):
         file_offset = segment.offset + (page_vaddr - segment.vaddr)
-        page = bytes(library.elf.data[file_offset:file_offset + PAGE])
-        page += bytes(PAGE - len(page))
-        digests.append(page_digest(page))
-        pages.append(page)
+        chunk = library.elf.data[file_offset:file_offset + PAGE]
+        start = page_index * PAGE
+        source[start:start + len(chunk)] = chunk
+        digests.append(page_digest(bytes(source[start:start + PAGE])))
     try:
-        unit = library.build(digests, b"".join(pages))
+        unit = library.build(digests, source)
     except EntryTableRefused as refusal:
         return {"index": index, "path": name, "refused": str(refusal)}
     unit.update({

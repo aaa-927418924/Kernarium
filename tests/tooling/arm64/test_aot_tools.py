@@ -2399,6 +2399,28 @@ class LargeLibraryTests(unittest.TestCase):
         unit = unit_words(library)
         self.assertTrue(self.contains(unit, self.gate_words(4095)))
 
+    def test_a_huge_unit_carries_the_refill_access_in_t1(self) -> None:
+        # A huge unit's branch to REFILL becomes a veneer through T2, which
+        # would clobber the access code the refill stub put in T2. The code
+        # travels in T1's high half (its low 32 bits are the slot) and
+        # REFILL moves it into T2 after the branch.
+        with mock.patch.object(rewrite, "HUGE_UNIT_WORDS", 0):
+            library = library_of(
+                [0xF9400020, 0xF9000022, RET], [(0, 12)]
+            )
+            unit = unit_words(library)
+        self.assertTrue(
+            self.contains(
+                unit,
+                [A.ubfx(rewrite.T2, rewrite.T1, 48, 16),
+                 A.ubfx(rewrite.T1, rewrite.T1, 0, 32)],
+            )
+        )
+        self.assertTrue(self.contains(unit, [A.movk(rewrite.T1, 0x800, 3)]))
+        self.assertTrue(self.contains(unit, [A.movk(rewrite.T1, 0x801, 3)]))
+        self.assertNotIn(A.movz(rewrite.T2, 0x800), unit)
+        self.assertNotIn(A.movz(rewrite.T2, 0x801), unit)
+
     def test_text_above_16_mib_in_the_address_space_builds(self) -> None:
         library = rewrite.Library(
             0,

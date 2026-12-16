@@ -64,6 +64,9 @@ library /system/lib64/liblz4.so
 library /apex/com.android.media.swcodec/lib64/libvpx.so
 library /apex/com.android.media.swcodec/lib64/libcodec2_soft_avcdec.so
 library /system/framework/oat/arm64/services.odex
+# The Launcher's own compiled Java (prebuilt speed in system_ext): the home
+# screen and recents run it on every frame.
+library /system_ext/priv-app/Launcher3QuickStep/oat/arm64/Launcher3QuickStep.odex
 
 # Native libraries the guest runs in every boot and app start, and the compiled
 # Java of one system app; each unit is at most 10 MiB.

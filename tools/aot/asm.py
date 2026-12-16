@@ -330,6 +330,11 @@ def adrp_word(rd: int, delta_pages: int) -> int:
 # ---- the assembler -------------------------------------------------------
 
 _B, _BC, _CBZ, _TBZ, _ADRP = range(5)
+# A label target is an int: below NAMED_BASE it is an index into the entry
+# table, at or above NAMED_BASE it indexes the compact named-label array
+# (new_named_label). String names stay supported for the few static labels.
+NAMED_BASE = 1 << 31
+NAMED_MASK = NAMED_BASE - 1
 
 
 class Assembler:
@@ -360,16 +365,26 @@ class Assembler:
         # entry labels; a dict of their names would cost gigabytes, so the
         # rewriter gives them integer ids and this array holds their words.
         self._entry: array("I") | None = None
+        # The positions of compact named labels allocated by new_named_label;
+        # code targets name an index into this array, avoiding a Python object
+        # and a string-keyed dict entry for every stub label of a huge unit.
+        self._named = array("I")
         self._resolved = False
 
     def reserve_entries(self, count: int) -> None:
         """Make room for `count` indexed entry labels (word indices)."""
         self._entry = array("I", [0]) * count
 
+    def new_named_label(self) -> int:
+        """Allocate a named label and return its integer target code."""
+        index = len(self._named)
+        self._named.append(0)
+        return NAMED_BASE | index
+
     # emission
     def label(self, name) -> None:
         if isinstance(name, int):
-            if self._entry is None:
+            if name < NAMED_BASE and self._entry is None:
                 raise AsmError("an indexed label needs reserve_entries")
             if name in self._pending:
                 raise AsmError(f"duplicate label {name}")
@@ -384,7 +399,10 @@ class Assembler:
         if self._pending:
             for name in self._pending:
                 if isinstance(name, int):
-                    self._entry[name] = position
+                    if name >= NAMED_BASE:
+                        self._named[name & NAMED_MASK] = position
+                    else:
+                        self._entry[name] = position
                 else:
                     self._labels[name] = position
             self._pending.clear()
@@ -437,6 +455,11 @@ class Assembler:
 
     def _label_index(self, name) -> int:
         if isinstance(name, int):
+            if name >= NAMED_BASE:
+                index = name & NAMED_MASK
+                if index >= len(self._named):
+                    raise AsmError(f"undefined named label {name}")
+                return self._named[index]
             if self._entry is None:
                 raise AsmError(f"undefined indexed label {name}")
             return self._entry[name]
